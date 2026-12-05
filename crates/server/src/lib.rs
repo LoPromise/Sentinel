@@ -1,0 +1,7 @@
+//! Library surface for tooling/tests: the dpkg version comparator is shared
+//! with the `vercmp_cli` example (differential fuzz harness) and integration
+//! tests. The server binary keeps its own private module tree in main.rs.
+
+pub mod advisory;
+pub mod db;
+pub mod dpkgver;

@@ -1,0 +1,34 @@
+# Sentinel decoders — parse raw log lines into named capture fields.
+# First matching decoder wins, so put more specific patterns first.
+#
+# Fields are extracted with named regex groups ( (?P<name>...) ).
+
+# SSH daemon lines: "sshd[1234]: Failed password for ..."
+[[decoder]]
+name = "sshd"
+regex = 'sshd\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
+
+# sudo lines: "sudo: pam_unix(sudo:auth): authentication failure ..."
+[[decoder]]
+name = "sudo"
+regex = 'sudo:\s*(?P<msg>.*)$'
+
+# su lines: "su: authentication failure" / "su[123]: FAILED SU (to root)"
+[[decoder]]
+name = "su"
+regex = '^su(\[\d+\])?:\s*(?P<msg>.*)$'
+
+# PAM generic: "pam_unix(sudo:auth): authentication failure; ..."
+[[decoder]]
+name = "pam"
+regex = 'pam_unix\((?P<service>[\w.-]+):(?P<op>\w+)\):\s*(?P<msg>.*)$'
+
+# Classic syslog: "Dec  4 12:00:00 host program[pid]: message"
+[[decoder]]
+name = "syslog"
+regex = '^(?P<ts>\w{3}\s+\d{1,2}\s[\d:]{8})\s+(?P<host>\S+)\s+(?P<program>[\w./-]+)(?:\[(?P<pid>\d+)\])?:\s*(?P<msg>.*)$'
+
+# Kernel ring buffer: "[   12.345678] message"
+[[decoder]]
+name = "kernel"
+regex = '^\[\s*(?P<ts>[\d.]+)\]\s+(?P<msg>.*)$'

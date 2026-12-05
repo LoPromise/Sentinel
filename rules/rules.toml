@@ -1,0 +1,95 @@
+# Sentinel detection rules (M1 starter pack).
+#
+# A rule fires when ALL of its conditions match the fields extracted by the
+# named decoder. decoder = "*" means "any decoded line".
+#
+# Fields:
+#   id          unique numeric rule id (5xxx = auth, 6xxx = kernel/system)
+#   level       0-16 alert severity
+#   group       logical grouping (used for dedup/stats)
+#   description shown in the alert
+#   decoder     decoder name this rule applies to (or "*")
+#   dedup_secs  collapse window for identical alerts
+#   mitre       ATT&CK technique ids (T-code or T-code.sub-technique)
+#
+# Condition kinds:
+#   regex   field value matches a regex (case-insensitive flags in pattern)
+#   exact   field value equals `value`
+#   exists  field is present (value ignored)
+
+[[rule]]
+id = 5701
+level = 10
+group = "authentication_failed"
+description = "SSH authentication failure"
+decoder = "sshd"
+mitre = ["T1110", "T1078"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)failed password|authentication failure|invalid user|connection closed by authenticating user"
+
+[[rule]]
+id = 5702
+level = 10
+group = "authentication_failed"
+description = "su authentication failure"
+decoder = "su"
+mitre = ["T1078.001"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)authentication failure|FAILED SU|conversation failed"
+
+[[rule]]
+id = 5703
+level = 5
+group = "privilege_escalation"
+description = "sudo authentication/command failure"
+decoder = "sudo"
+mitre = ["T1548.003"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)incorrect password|authentication failure|3 incorrect password attempts|user NOT in sudoers|command not allowed"
+
+[[rule]]
+id = 5704
+level = 8
+group = "authentication"
+description = "PAM authentication failure"
+decoder = "pam"
+mitre = ["T1078"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)authentication failure|auth cannot open session"
+
+[[rule]]
+id = 4101
+level = 3
+group = "authentication_success"
+description = "SSH login accepted"
+decoder = "sshd"
+mitre = ["T1078"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "Accepted (password|publickey|keyboard-interactive)"
+
+[[rule]]
+id = 6001
+level = 6
+group = "kernel"
+description = "Kernel OOM killer activity"
+decoder = "kernel"
+dedup_secs = 60
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)out of memory|oom-killer|killed process"

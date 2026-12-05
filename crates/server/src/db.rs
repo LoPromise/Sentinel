@@ -1,0 +1,583 @@
+//! SQLite storage: schema, batched writer task, query helpers.
+//!
+//! Single-writer design: one task owns all writes (batched in transactions,
+//! flushed every ~200ms or 512 rows). Readers (API) share the same connection
+//! behind a mutex; WAL mode keeps reads non-blocking against writes.
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id         TEXT PRIMARY KEY,
+    hostname         TEXT NOT NULL,
+    enrolled_ms      INTEGER NOT NULL,
+    last_seen_ms     INTEGER,
+    last_rss_kb      INTEGER,
+    protocol_version INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS events (
+    id       INTEGER PRIMARY KEY,
+    agent_id TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    ts_ms    INTEGER NOT NULL,
+    payload  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_agent_ts ON events(agent_id, ts_ms DESC);
+CREATE TABLE IF NOT EXISTS enrollment_keys (
+    key            TEXT PRIMARY KEY,
+    uses_remaining INTEGER NOT NULL,
+    created_ms     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alerts (
+    id          INTEGER PRIMARY KEY,
+    agent_id    TEXT NOT NULL,
+    rule_id     INTEGER NOT NULL,
+    level       INTEGER NOT NULL,
+    grp         TEXT NOT NULL,
+    description TEXT NOT NULL,
+    mitre       TEXT NOT NULL DEFAULT '[]',
+    dedup_key   TEXT NOT NULL,
+    payload     TEXT NOT NULL,
+    count       INTEGER NOT NULL DEFAULT 1,
+    first_seen_ms INTEGER NOT NULL,
+    last_seen_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_last_seen ON alerts(last_seen_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts(dedup_key);
+CREATE INDEX IF NOT EXISTS idx_alerts_agent ON alerts(agent_id, last_seen_ms DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    payload, content='events', content_rowid='id', tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts(rowid, payload) VALUES (new.id, new.payload);
+END;
+CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+    INSERT INTO events_fts(events_fts, rowid, payload) VALUES ('delete', old.id, old.payload);
+END;
+CREATE TABLE IF NOT EXISTS advisories (
+    source_pkg    TEXT NOT NULL,
+    cve           TEXT NOT NULL,
+    suite         TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT '',
+    fixed_version TEXT NOT NULL DEFAULT '',
+    urgency       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source_pkg, cve, suite)
+);
+CREATE INDEX IF NOT EXISTS idx_advisories_src ON advisories(source_pkg, suite);
+CREATE TABLE IF NOT EXISTS pkg_source (
+    binary TEXT PRIMARY KEY,
+    source TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feed_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+/// One queued event row (payload already serialized to JSON text).
+#[derive(Debug, Clone)]
+pub struct StoredRow {
+    pub kind: String,
+    pub ts_ms: i64,
+    pub payload: String,
+}
+
+/// One alert candidate on its way to the writer (dedup happens in the flush).
+#[derive(Debug, Clone)]
+pub struct AlertIn {
+    pub agent_id: String,
+    pub rule_id: u32,
+    pub level: u8,
+    pub group: String,
+    pub description: String,
+    /// JSON array of MITRE technique ids.
+    pub mitre: String,
+    pub dedup_key: String,
+    pub payload: String,
+    pub ts_ms: i64,
+    pub window_ms: i64,
+}
+
+/// Messages from the agent port / API into the writer task.
+pub enum DbWrite {
+    Events { agent_id: String, rows: Vec<StoredRow> },
+    Heartbeat { agent_id: String, ts_ms: u64, rss_kb: Option<u64> },
+    Alerts { alerts: Vec<AlertIn> },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRow {
+    pub agent_id: String,
+    pub hostname: String,
+    pub enrolled_ms: i64,
+    pub last_seen_ms: Option<i64>,
+    pub last_rss_kb: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRow {
+    pub kind: String,
+    pub ts_ms: i64,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Stats {
+    pub agents: i64,
+    pub events: i64,
+    pub alerts: i64,
+    pub enrollment_keys: i64,
+}
+
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(parent) = path.parent() {
+        fs_create_dir_all(parent)?;
+    }
+    let conn = Connection::open(path)
+        .with_context(|| format!("opening sqlite db {}", path.display()))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA auto_vacuum=INCREMENTAL;
+         PRAGMA busy_timeout=5000;",
+    )?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}
+
+fn fs_create_dir_all(p: &Path) -> Result<()> {
+    std::fs::create_dir_all(p).with_context(|| format!("creating {}", p.display()))?;
+    Ok(())
+}
+
+/// Spawn the batched writer task. It flushes on interval or when the batch
+/// reaches `BATCH_ROWS`, and does a final flush when the channel closes.
+pub fn spawn_writer(conn: Arc<Mutex<Connection>>, mut rx: mpsc::Receiver<DbWrite>) -> tokio::task::JoinHandle<()> {
+    const BATCH_ROWS: usize = 512;
+    tokio::spawn(async move {
+        let mut buf: Vec<DbWrite> = Vec::new();
+        let mut rows_pending = 0usize;
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    match msg {
+                        Some(m) => {
+                            rows_pending += match &m {
+                                DbWrite::Events { rows, .. } => rows.len(),
+                                DbWrite::Heartbeat { .. } => 1,
+                                DbWrite::Alerts { alerts } => alerts.len(),
+                            };
+                            buf.push(m);
+                            if rows_pending >= BATCH_ROWS {
+                                flush(&conn, &mut buf, &mut rows_pending);
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                _ = tick.tick() => {
+                    flush(&conn, &mut buf, &mut rows_pending);
+                }
+            }
+        }
+        flush(&conn, &mut buf, &mut rows_pending);
+        debug!("db writer exited");
+    })
+}
+
+fn flush(conn: &Arc<Mutex<Connection>>, buf: &mut Vec<DbWrite>, rows_pending: &mut usize) {
+    if buf.is_empty() {
+        return;
+    }
+    let mut guard = match conn.lock() {
+        Ok(g) => g,
+        Err(e) => {
+            warn!("db lock poisoned: {e}; dropping {} writes", buf.len());
+            buf.clear();
+            *rows_pending = 0;
+            return;
+        }
+    };
+    let tx = match guard.transaction() {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("db transaction begin failed: {e}");
+            buf.clear();
+            *rows_pending = 0;
+            return;
+        }
+    };
+    for msg in buf.drain(..) {
+        match msg {
+            DbWrite::Events { agent_id, rows } => {
+                for r in rows {
+                    if let Err(e) = tx.execute(
+                        "INSERT INTO events(agent_id, kind, ts_ms, payload) VALUES (?1,?2,?3,?4)",
+                        params![agent_id, r.kind, r.ts_ms, r.payload],
+                    ) {
+                        warn!("insert event failed: {e}");
+                    }
+                }
+            }
+            DbWrite::Heartbeat { agent_id, ts_ms, rss_kb } => {
+                if let Err(e) = tx.execute(
+                    "UPDATE agents SET last_seen_ms=?2, last_rss_kb=?3 WHERE agent_id=?1",
+                    params![agent_id, ts_ms as i64, rss_kb.map(|v| v as i64)],
+                ) {
+                    warn!("heartbeat update failed: {e}");
+                }
+            }
+            DbWrite::Alerts { alerts } => {
+                for a in alerts {
+                    // Upsert by dedup_key inside the collapse window: either
+                    // bump the existing alert or insert a fresh one.
+                    let res = tx.execute(
+                        "UPDATE alerts SET count = count + 1, last_seen_ms = ?2
+                         WHERE dedup_key = ?1 AND last_seen_ms >= ?3",
+                        params![a.dedup_key, a.ts_ms, a.ts_ms - a.window_ms],
+                    );
+                    match res {
+                        Ok(0) => {
+                            if let Err(e) = tx.execute(
+                                "INSERT INTO alerts(agent_id, rule_id, level, grp, description,
+                                 mitre, dedup_key, payload, count, first_seen_ms, last_seen_ms)
+                                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1,?9,?9)",
+                                params![
+                                    a.agent_id,
+                                    a.rule_id as i64,
+                                    a.level as i64,
+                                    a.group,
+                                    a.description,
+                                    a.mitre,
+                                    a.dedup_key,
+                                    a.payload,
+                                    a.ts_ms,
+                                ],
+                            ) {
+                                warn!("insert alert failed: {e}");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => warn!("alert upsert failed: {e}"),
+                    }
+                }
+            }
+        }
+    }
+    *rows_pending = 0;
+    if let Err(e) = tx.commit() {
+        warn!("db commit failed: {e}");
+    }
+}
+
+// ---------- synchronous helpers used by the API / CLI ----------
+
+pub fn insert_enrollment_key(conn: &Connection, key: &str, uses: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO enrollment_keys(key, uses_remaining, created_ms) VALUES (?1,?2,?3)",
+        params![key, uses, now_ms() as i64],
+    )?;
+    Ok(())
+}
+
+/// Atomically consume one use of `key` and register the agent. Returns Ok(false)
+/// if the key is unknown/exhausted; Err on db failure (transaction rolled back).
+pub fn consume_key_and_insert_agent(
+    conn: &mut Connection,
+    key: &str,
+    agent_id: &str,
+    hostname: &str,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
+        "UPDATE enrollment_keys SET uses_remaining = uses_remaining - 1
+         WHERE key = ?1 AND uses_remaining > 0",
+        params![key],
+    )?;
+    if changed == 0 {
+        tx.rollback()?;
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO agents(agent_id, hostname, enrolled_ms, protocol_version)
+         VALUES (?1,?2,?3,?4)",
+        params![agent_id, hostname, now_ms() as i64, sentinel_common::PROTOCOL_VERSION as i64],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn agent_exists(conn: &Connection, agent_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM agents WHERE agent_id=?1",
+        params![agent_id],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+pub fn list_agents(conn: &Connection) -> Result<Vec<AgentRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT agent_id, hostname, enrolled_ms, last_seen_ms, last_rss_kb
+         FROM agents ORDER BY last_seen_ms DESC NULLS LAST, agent_id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(AgentRow {
+                agent_id: r.get(0)?,
+                hostname: r.get(1)?,
+                enrolled_ms: r.get(2)?,
+                last_seen_ms: r.get(3)?,
+                last_rss_kb: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn recent_events(conn: &Connection, agent_id: &str, limit: i64) -> Result<Vec<EventRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT kind, ts_ms, payload FROM events
+         WHERE agent_id=?1 ORDER BY ts_ms DESC, id DESC LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![agent_id, limit], |r| {
+            let payload: String = r.get(2)?;
+            Ok(EventRow {
+                kind: r.get(0)?,
+                ts_ms: r.get(1)?,
+                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::String(payload)),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn stats(conn: &Connection) -> Result<Stats> {
+    let agents: i64 = conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+    let events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+    let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM alerts", [], |r| r.get(0))?;
+    let keys: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM enrollment_keys WHERE uses_remaining > 0",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(Stats { agents, events, alerts, enrollment_keys: keys })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertRow {
+    pub id: i64,
+    pub agent_id: String,
+    pub rule_id: i64,
+    pub level: i64,
+    pub group: String,
+    pub description: String,
+    pub mitre: Vec<String>,
+    pub payload: serde_json::Value,
+    pub count: i64,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+}
+
+pub fn list_alerts(conn: &Connection, limit: i64) -> Result<Vec<AlertRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, agent_id, rule_id, level, grp, description, mitre, payload,
+                count, first_seen_ms, last_seen_ms
+         FROM alerts ORDER BY last_seen_ms DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            let mitre: String = r.get(6)?;
+            let payload: String = r.get(7)?;
+            Ok(AlertRow {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                rule_id: r.get(2)?,
+                level: r.get(3)?,
+                group: r.get(4)?,
+                description: r.get(5)?,
+                mitre: serde_json::from_str(&mitre).unwrap_or_default(),
+                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::String(payload)),
+                count: r.get(8)?,
+                first_seen_ms: r.get(9)?,
+                last_seen_ms: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub id: i64,
+    pub agent_id: String,
+    pub kind: String,
+    pub ts_ms: i64,
+    pub payload: serde_json::Value,
+}
+
+/// Full-text search over event payloads (FTS5, unicode61 tokenizer).
+/// The query is tokenized and each token quoted, so only plain words work —
+/// no FTS syntax is passed through from user input.
+pub fn search_events(
+    conn: &Connection,
+    query: &str,
+    agent_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<SearchHit>> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let match_expr = tokens.join(" AND ");
+    let sql = if agent_id.is_some() {
+        "SELECT e.id, e.agent_id, e.kind, e.ts_ms, e.payload
+         FROM events_fts f JOIN events e ON e.id = f.rowid
+         WHERE events_fts MATCH ?1 AND e.agent_id = ?2
+         ORDER BY e.ts_ms DESC LIMIT ?3"
+    } else {
+        "SELECT e.id, e.agent_id, e.kind, e.ts_ms, e.payload
+         FROM events_fts f JOIN events e ON e.id = f.rowid
+         WHERE events_fts MATCH ?1
+         ORDER BY e.ts_ms DESC LIMIT ?2"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = if let Some(aid) = agent_id {
+        stmt.query_map(params![match_expr, aid, limit], map_hit)?
+    } else {
+        stmt.query_map(params![match_expr, limit], map_hit)?
+    };
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn map_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    let payload: String = r.get(4)?;
+    Ok(SearchHit {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        kind: r.get(2)?,
+        ts_ms: r.get(3)?,
+        payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::String(payload)),
+    })
+}
+
+/// Latest inventory snapshot for an agent (packages/ports/processes live in
+/// the payload; we return the newest one only).
+pub fn latest_inventory(conn: &Connection, agent_id: &str) -> Result<Option<serde_json::Value>> {
+    let res = conn.query_row(
+        "SELECT payload FROM events WHERE agent_id = ?1 AND kind = 'inventory'
+         ORDER BY ts_ms DESC, id DESC LIMIT 1",
+        params![agent_id],
+        |r| {
+            let s: String = r.get(0)?;
+            Ok(s)
+        },
+    );
+    match res {
+        Ok(s) => Ok(Some(
+            serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
+        )),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Like [`latest_inventory`], but also returns the event's ts_ms so callers
+/// can cache match results and invalidate when the inventory changes.
+pub fn latest_inventory_with_ts(
+    conn: &Connection,
+    agent_id: &str,
+) -> Result<Option<(i64, serde_json::Value)>> {
+    let res = conn.query_row(
+        "SELECT ts_ms, payload FROM events WHERE agent_id = ?1 AND kind = 'inventory'
+         ORDER BY ts_ms DESC, id DESC LIMIT 1",
+        params![agent_id],
+        |r| {
+            let s: String = r.get(1)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
+            ))
+        },
+    );
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_and_key_flow() {
+        let dir = std::env::temp_dir().join(format!("sentinel-dbtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&dir.join("test.db")).unwrap();
+        insert_enrollment_key(&mut conn, "k1", 1).unwrap();
+        assert!(consume_key_and_insert_agent(&mut conn, "k1", "agent-1", "host1").unwrap());
+        // second use of a single-use key must fail
+        assert!(!consume_key_and_insert_agent(&mut conn, "k1", "agent-2", "host2").unwrap());
+        // unknown key fails
+        assert!(!consume_key_and_insert_agent(&mut conn, "nope", "agent-3", "host3").unwrap());
+        assert!(agent_exists(&conn, "agent-1"));
+        assert!(!agent_exists(&conn, "agent-2"));
+        let s = stats(&conn).unwrap();
+        assert_eq!(s.agents, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_and_heartbeat_flow() {
+        let dir = std::env::temp_dir().join(format!("sentinel-dbtest-ev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("test.db")).unwrap();
+        // register an agent directly
+        conn.execute(
+            "INSERT INTO agents(agent_id, hostname, enrolled_ms, protocol_version) VALUES ('a1','h1',1,1)",
+            [],
+        )
+        .unwrap();
+        {
+            let rows = vec![
+                StoredRow { kind: "log".into(), ts_ms: 100, payload: r#"{"line":"x"}"#.into() },
+                StoredRow { kind: "inventory".into(), ts_ms: 101, payload: "{}".into() },
+            ];
+            // exercise the same INSERT path the writer uses
+            for r in &rows {
+                conn.execute(
+                    "INSERT INTO events(agent_id, kind, ts_ms, payload) VALUES ('a1',?1,?2,?3)",
+                    params![r.kind, r.ts_ms, r.payload],
+                )
+                .unwrap();
+            }
+        }
+        let evs = recent_events(&conn, "a1", 10).unwrap();
+        assert_eq!(evs.len(), 2);
+        // newest first
+        assert_eq!(evs[0].kind, "inventory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,555 @@
+//! sentinel-server — the Wazuh replacement server.
+//!
+//! Two listeners:
+//!   * agent port  — mTLS (server + client certs from the sentinel CA), NDJSON telemetry
+//!   * API port    — HTTPS (enrollment + REST + built-in dashboard)
+mod agent_port;
+mod advisory;
+mod api;
+mod certs;
+mod config;
+mod db;
+mod dpkgver;
+mod rules;
+mod tls_listener;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use uuid::Uuid;
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
+use tokio_rustls::server::TlsAcceptor;
+use tracing::info;
+
+use certs::Pki;
+use config::ServerConfig;
+
+/// Default rule files shipped with the binary; installed into the data dir
+/// on first run so operators can edit them.
+const DEFAULT_DECODERS: &str = include_str!("../../../rules/decoders.toml");
+const DEFAULT_RULES: &str = include_str!("../../../rules/rules.toml");
+
+#[derive(Parser, Debug)]
+#[command(name = "sentinel-server", version, about = "Sentinel security server (Wazuh replacement)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Run the server (agent port + API)
+    Run {
+        /// TOML config file (optional; defaults apply otherwise)
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        agent_listen: Option<String>,
+        #[arg(long)]
+        api_listen: Option<String>,
+    },
+    /// Generate a new enrollment key and print it
+    NewKey {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// How many agents may use this key
+        #[arg(long, default_value_t = 1)]
+        uses: i64,
+    },
+    /// Validate decoders/rules TOML and exit (CI / pre-deploy check)
+    CheckRules {
+        /// Rules directory (default: <data_dir>/rules, or embedded defaults)
+        #[arg(long)]
+        rules_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Download + ingest distro vulnerability feeds (Debian Security Tracker
+    /// and the binary Packages index) into the advisory tables
+    RefreshFeeds {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Distro suites to track (repeatable). Default: trixie
+        #[arg(long = "suite")]
+        suites: Vec<String>,
+        /// Offline: read the tracker JSON from this file instead of downloading
+        #[arg(long)]
+        tracker_file: Option<PathBuf>,
+        /// Offline: read the gzipped Packages index from this file
+        #[arg(long)]
+        packages_file: Option<PathBuf>,
+        /// Override the tracker URL
+        #[arg(long)]
+        tracker_url: Option<String>,
+        /// Override the Packages index URL
+        #[arg(long)]
+        packages_url: Option<String>,
+    },
+    /// Match installed packages against stored advisories; print CVE hits
+    Cves {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Agent id — uses its latest inventory event from the DB
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Raw /var/lib/dpkg/status file (offline testing without an agent)
+        #[arg(long)]
+        dpkg_status: Option<PathBuf>,
+        /// Distro suites to match (repeatable). Default: trixie
+        #[arg(long = "suite")]
+        suites: Vec<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt::init();
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Run { config, data_dir, agent_listen, api_listen } => {
+            run(config, data_dir, agent_listen, api_listen).await
+        }
+        Cmd::NewKey { config, data_dir, uses } => new_key(config, data_dir, uses),
+        Cmd::CheckRules { rules_dir, config, data_dir } => check_rules(rules_dir, config, data_dir),
+        Cmd::RefreshFeeds { config, data_dir, suites, tracker_file, packages_file, tracker_url, packages_url } => {
+            refresh_feeds(config, data_dir, suites, tracker_file, packages_file, tracker_url, packages_url)
+        }
+        Cmd::Cves { config, data_dir, agent_id, dpkg_status, suites } => {
+            cves_cmd(config, data_dir, agent_id, dpkg_status, suites)
+        }
+    }
+}
+
+fn load_config(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    agent_listen: Option<String>,
+    api_listen: Option<String>,
+) -> Result<ServerConfig> {
+    let mut cfg = ServerConfig::load(config.as_deref())?;
+    if let Some(d) = data_dir {
+        cfg.data_dir = d;
+    }
+    if let Some(a) = agent_listen {
+        cfg.agent_listen = a;
+    }
+    if let Some(i) = api_listen {
+        cfg.api_listen = i;
+    }
+    Ok(cfg)
+}
+
+async fn run(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    agent_listen: Option<String>,
+    api_listen: Option<String>,
+) -> Result<()> {
+    let cfg = load_config(config, data_dir, agent_listen, api_listen)?;
+    std::fs::create_dir_all(&cfg.data_dir)?;
+
+    // --- rules + decoders (installed defaults on first run) ---
+    let rules_dir = cfg.data_dir.join("rules");
+    install_default_rules(&rules_dir)?;
+    let (rules, report) = rules::load(&rules_dir)
+        .context("loading rules (fix the TOML files or run `check-rules`)")?;
+    if !report.ok() {
+        for e in &report.errors {
+            eprintln!("rules error: {e}");
+        }
+        bail!("rule set has {} error(s) — refusing to start", report.errors.len());
+    }
+    for w in &report.warnings {
+        info!("rules warning: {w}");
+    }
+    let rules = Arc::new(rules);
+    info!(
+        "rules loaded: {} decoders, {} rules",
+        rules.decoders.len(),
+        rules.rules.len()
+    );
+
+    // --- live broadcast (dashboard websocket) ---
+    let (ws_tx, _) = broadcast::channel::<String>(1024);
+
+    // --- database + batched writer ---
+    let db_path = cfg.data_dir.join("sentinel.db");
+    let conn = db::open(&db_path)?;
+    let db = Arc::new(Mutex::new(conn));
+    let (db_tx, db_rx) = mpsc::channel::<db::DbWrite>(2048);
+    let writer = db::spawn_writer(Arc::clone(&db), db_rx);
+    info!("sqlite at {}", db_path.display());
+
+    // --- PKI ---
+    let pki = Arc::new(
+        Pki::load_or_create(&cfg.data_dir.join("pki"), &cfg.server_names)
+            .context("PKI load/create failed")?,
+    );
+    info!("PKI at {} (CA CN=sentinel-ca)", pki.dir.display());
+
+    // --- agent mTLS port ---
+    let agent_tls = server_tls_config(&pki, Some(&pki.ca_cert_pem))?;
+    let agent_listener = TcpListener::bind(&cfg.agent_listen)
+        .await
+        .with_context(|| format!("binding agent port {}", cfg.agent_listen))?;
+    let port = agent_port::AgentPort {
+        tls: Arc::new(agent_tls),
+        db: Arc::clone(&db),
+        db_tx: db_tx.clone(),
+        rules: Arc::clone(&rules),
+        ws_tx: ws_tx.clone(),
+    };
+    tokio::spawn(port.run(agent_listener));
+    info!("agent port: {}", cfg.agent_listen);
+
+    // --- HTTPS API + dashboard ---
+    let api_tls = server_tls_config(&pki, None)?;
+    let api_listener = TcpListener::bind(&cfg.api_listen)
+        .await
+        .with_context(|| format!("binding api port {}", cfg.api_listen))?;
+    let api_addr: SocketAddr = api_listener.local_addr()?;
+    let tls_listener = tls_listener::TlsListener::new(api_listener, TlsAcceptor::from(Arc::new(api_tls)));
+    let app = api::router(api::ApiState {
+        db: Arc::clone(&db),
+        pki: Arc::clone(&pki),
+        agent_listen: cfg.agent_listen.clone(),
+        rules: Arc::clone(&rules),
+        ws_tx: ws_tx.clone(),
+        cve_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+    });
+    info!("API + dashboard: https://{api_addr}");
+
+    axum::serve(tls_listener, app.into_make_service())
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("shutdown signal received");
+        })
+        .await
+        .context("api server error")?;
+
+    // Let the writer flush and exit.
+    drop(db_tx);
+    let _ = writer.await;
+    info!("bye");
+    Ok(())
+}
+
+fn new_key(config: Option<PathBuf>, data_dir: Option<PathBuf>, uses: i64) -> Result<()> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
+    let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    db::insert_enrollment_key(&conn, &key, uses)?;
+    println!("{key}");
+    println!(
+        "# valid for {} use(s); stored in {}",
+        uses,
+        cfg.data_dir.join("sentinel.db").display()
+    );
+    Ok(())
+}
+
+/// Copy the shipped default decoder/rule files into the rules dir if they
+/// are not there yet (first run). Existing files are never touched.
+fn install_default_rules(rules_dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(rules_dir)?;
+    let dec = rules_dir.join("decoders.toml");
+    let rul = rules_dir.join("rules.toml");
+    if !dec.exists() {
+        std::fs::write(&dec, DEFAULT_DECODERS)
+            .with_context(|| format!("writing {}", dec.display()))?;
+    }
+    if !rul.exists() {
+        std::fs::write(&rul, DEFAULT_RULES)
+            .with_context(|| format!("writing {}", rul.display()))?;
+    }
+    Ok(())
+}
+
+fn check_rules(
+    rules_dir: Option<PathBuf>,
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<()> {
+    let dir = match rules_dir {
+        Some(d) => d,
+        None => {
+            let cfg = load_config(config, data_dir, None, None)?;
+            cfg.data_dir.join("rules")
+        }
+    };
+    // No dir given and none exists: validate the embedded defaults instead.
+    let mut tmp: Option<PathBuf> = None;
+    let dir = if !dir.exists() {
+        let t = std::env::temp_dir().join(format!("sentinel-checkrules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t)?;
+        std::fs::write(t.join("decoders.toml"), DEFAULT_DECODERS)?;
+        std::fs::write(t.join("rules.toml"), DEFAULT_RULES)?;
+        tmp = Some(t.clone());
+        t
+    } else {
+        dir
+    };
+
+    let (set, report) = rules::load(&dir)?;
+    println!("rules dir : {}", dir.display());
+    println!("decoders  : {}", set.decoders.len());
+    for d in &set.decoders {
+        println!("  - {}", d.name);
+    }
+    println!("rules     : {}", set.rules.len());
+    for r in &set.rules {
+        println!(
+            "  - {:>5}  lvl {:>2}  {:<24} decoder={}",
+            r.id, r.level, r.group, r.decoder
+        );
+    }
+    for w in &report.warnings {
+        println!("warning : {w}");
+    }
+    for e in &report.errors {
+        eprintln!("ERROR   : {e}");
+    }
+    if let Some(t) = tmp {
+        let _ = std::fs::remove_dir_all(t);
+    }
+    if report.ok() {
+        println!("OK: rule set is valid");
+        Ok(())
+    } else {
+        bail!("{} error(s) found", report.errors.len())
+    }
+}
+
+/// Build a rustls ServerConfig. If `ca_pem` is given, client certs are
+/// required and verified against that CA (mTLS); otherwise server-only TLS.
+fn server_tls_config(pki: &Pki, ca_pem: Option<&str>) -> Result<rustls::ServerConfig> {
+    let certs = parse_cert_pems(&pki.server_cert_pem)?;
+    let key = parse_private_key_pem(&pki.server_key_pem)?;
+    let builder = match ca_pem {
+        Some(ca) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in rustls_pemfile::certs(&mut ca.as_bytes()) {
+                roots.add(c?)?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .context("client cert verifier")?;
+            rustls::ServerConfig::builder().with_client_cert_verifier(verifier)
+        }
+        None => rustls::ServerConfig::builder().with_no_client_auth(),
+    };
+    Ok(builder.with_single_cert(certs, key)?)
+}
+
+fn parse_cert_pems(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
+    let mut cursor = std::io::Cursor::new(pem.as_bytes());
+    let mut out = Vec::new();
+    for c in rustls_pemfile::certs(&mut cursor) {
+        out.push(c?);
+    }
+    if out.is_empty() {
+        anyhow::bail!("no certificates found in PEM");
+    }
+    Ok(out)
+}
+
+fn parse_private_key_pem(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    let mut cursor = std::io::Cursor::new(pem.as_bytes());
+    rustls_pemfile::private_key(&mut cursor)?.context("no private key found in PEM")
+}
+
+// ---------------------------------------------------------------------------
+// M2: vulnerability feeds (Debian Security Tracker + Packages index)
+// ---------------------------------------------------------------------------
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn default_suites(suites: Vec<String>) -> Vec<String> {
+    if suites.is_empty() {
+        vec!["trixie".to_string()]
+    } else {
+        suites
+    }
+}
+
+/// ureq caps convenience body readers at 10 MB by default; the tracker feed
+/// is ~97 MB, so raise the limit explicitly.
+fn http_get_text(url: &str) -> Result<String> {
+    let mut resp = ureq::get(url).call().with_context(|| format!("GET {url}"))?;
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(256 * 1024 * 1024)
+        .read_to_string()
+        .context("reading response body")?;
+    Ok(body)
+}
+
+fn http_get_vec(url: &str, limit_mb: u64) -> Result<Vec<u8>> {
+    let mut resp = ureq::get(url).call().with_context(|| format!("GET {url}"))?;
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(limit_mb * 1024 * 1024)
+        .read_to_vec()
+        .context("reading response body")?;
+    Ok(bytes)
+}
+
+fn refresh_feeds(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    suites: Vec<String>,
+    tracker_file: Option<PathBuf>,
+    packages_file: Option<PathBuf>,
+    tracker_url: Option<String>,
+    packages_url: Option<String>,
+) -> Result<()> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let mut conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
+
+    let suites = default_suites(suites);
+    let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
+
+    // --- Debian Security Tracker JSON ---
+    let tracker_json = match tracker_file {
+        Some(p) => std::fs::read_to_string(&p)
+            .with_context(|| format!("reading tracker file {}", p.display()))?,
+        None => {
+            let url = tracker_url.unwrap_or_else(|| {
+                "https://security-tracker.debian.org/tracker/data/json".to_string()
+            });
+            eprintln!("downloading {url} ...");
+            http_get_text(&url)?
+        }
+    };
+    let rows = advisory::parse_tracker_feed(&tracker_json)?;
+    let stored = advisory::store_advisories(&mut conn, &rows, &suite_refs)?;
+    advisory::set_feed_meta(&conn, "tracker_refreshed_ms", &now_ms().to_string())?;
+    advisory::set_feed_meta(&conn, "tracker_rows_parsed", &rows.len().to_string())?;
+    advisory::set_feed_meta(&conn, "advisories_stored", &stored.to_string())?;
+    advisory::set_feed_meta(&conn, "suites", &suites.join(","))?;
+    eprintln!(
+        "advisories: {} rows parsed, {} stored for [{}]",
+        rows.len(),
+        stored,
+        suites.join(", ")
+    );
+
+    // --- binary -> source mapping (Packages index, gzipped) ---
+    if let Some(p) = packages_file {
+        let f = std::fs::File::open(&p)
+            .with_context(|| format!("reading packages file {}", p.display()))?;
+        let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
+        let map = advisory::parse_packages_index(std::io::BufReader::new(gz))?;
+        let n = advisory::store_pkg_source(&mut conn, &map)?;
+        eprintln!("pkg_source: {} binary->source mappings (from {})", n, p.display());
+        advisory::set_feed_meta(&conn, "pkg_source_refreshed_ms", &now_ms().to_string())?;
+    } else {
+        for suite in &suites {
+            let url = packages_url.clone().unwrap_or_else(|| {
+                format!(
+                    "https://deb.debian.org/debian/dists/{suite}/main/binary-amd64/Packages.gz"
+                )
+            });
+            eprintln!("downloading {url} ...");
+            let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(http_get_vec(&url, 64)?));
+            let map = advisory::parse_packages_index(std::io::BufReader::new(gz))?;
+            let n = advisory::store_pkg_source(&mut conn, &map)?;
+            eprintln!("pkg_source: {} binary->source mappings ({suite})", n);
+        }
+        advisory::set_feed_meta(&conn, "pkg_source_refreshed_ms", &now_ms().to_string())?;
+    }
+
+    println!(
+        "OK: feeds refreshed - {} advisories stored, suites: {}",
+        stored,
+        suites.join(", ")
+    );
+    Ok(())
+}
+
+fn cves_cmd(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    agent_id: Option<String>,
+    dpkg_status: Option<PathBuf>,
+    suites: Vec<String>,
+) -> Result<()> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    let conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
+    let suites = default_suites(suites);
+    let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
+
+    let packages: Vec<(String, String)> = if let Some(p) = dpkg_status {
+        advisory::parse_dpkg_status(
+            &std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?,
+        )
+    } else if let Some(id) = agent_id {
+        let inv = db::latest_inventory(&conn, &id)?
+            .with_context(|| format!("agent {id}: no inventory event yet"))?;
+        let arr = inv
+            .get("packages")
+            .and_then(|p| p.get("packages"))
+            .and_then(|a| a.as_array())
+            .with_context(|| "inventory payload has no packages.packages array")?;
+        arr.iter()
+            .filter_map(|p| {
+                Some((
+                    p.get("name")?.as_str()?.to_string(),
+                    p.get("version")?.as_str()?.to_string(),
+                ))
+            })
+            .collect()
+    } else {
+        bail!("give --agent-id <id> or --dpkg-status <file>");
+    };
+
+    let rep = advisory::match_packages(&conn, &packages, &suite_refs)?;
+    println!(
+        "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {}",
+        "CVE", "SOURCE", "BINARY", "INSTALLED", "FIXED", "URGENCY", "STATUS"
+    );
+    for h in &rep.hits {
+        let fixed = if h.fixed_version.is_empty() {
+            "-".to_string()
+        } else {
+            h.fixed_version.clone()
+        };
+        println!(
+            "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {}",
+            h.cve, h.source_pkg, h.binary_pkg, h.installed, fixed, h.urgency, h.status
+        );
+    }
+    println!("---");
+    println!(
+        "packages checked: {} | CVE hits: {} | malformed versions skipped: {} | unmapped packages: {}",
+        rep.packages_checked,
+        rep.hits.len(),
+        rep.malformed_versions,
+        rep.packages_without_source
+    );
+    Ok(())
+}

@@ -1,0 +1,257 @@
+//! Agent runtime: connect, handshake, then maintain one NDJSON session.
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ServerMsg};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_rustls::TlsConnector;
+use tracing::{debug, info, warn};
+
+use crate::collect::{self, now_ms};
+use crate::config::AgentConfig;
+use crate::tls::client_tls_config;
+
+pub async fn run(cfg: AgentConfig) -> Result<()> {
+    if cfg.agent_id.is_empty() {
+        bail!("not enrolled — run `sentinel-agent enroll` first");
+    }
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let result = tokio::select! {
+            r = session(&cfg) => r,
+            _ = tokio::signal::ctrl_c() => { info!("shutting down"); return Ok(()); }
+        };
+        match result {
+            Ok(()) => {
+                info!("session ended");
+                backoff = Duration::from_secs(1);
+            }
+            Err(e) => warn!("session error: {e:#}"),
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::signal::ctrl_c() => { info!("shutting down"); return Ok(()); }
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn session(cfg: &AgentConfig) -> Result<()> {
+    let ca_pem = std::fs::read_to_string(&cfg.ca_cert_path)
+        .with_context(|| format!("reading CA cert {}", cfg.ca_cert_path))?;
+    let cert_pem = std::fs::read_to_string(&cfg.client_cert_path)
+        .with_context(|| format!("reading client cert {}", cfg.client_cert_path))?;
+    let key_pem = std::fs::read_to_string(&cfg.client_key_path)
+        .with_context(|| format!("reading client key {}", cfg.client_key_path))?;
+    let tls = client_tls_config(&ca_pem, Some((&cert_pem, &key_pem)))?;
+    let name = cfg.tls_server_name()?;
+
+    let tcp = TcpStream::connect(&cfg.server)
+        .await
+        .with_context(|| format!("connecting to {}", cfg.server))?;
+    let stream = TlsConnector::from(Arc::new(tls))
+        .connect(name, tcp)
+        .await
+        .context("TLS handshake failed")?;
+    info!("TLS connected to {}", cfg.server);
+
+    let (rd, wr) = tokio::io::split(stream);
+    let (write_tx, mut write_rx) = mpsc::channel::<AgentMsg>(256);
+    let (event_tx, event_rx) = mpsc::channel::<Event>(8192);
+    let mut set = tokio::task::JoinSet::new();
+
+    // Writer task: everything serialized goes to the socket.
+    set.spawn(async move {
+        let mut w = BufWriter::new(wr);
+        while let Some(msg) = write_rx.recv().await {
+            let mut s = match serde_json::to_string(&msg) {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!("message serialization failed: {e}");
+                    continue;
+                }
+            };
+            s.push('\n');
+            let res = w.write_all(s.as_bytes()).await;
+            let res = match res {
+                Ok(()) => w.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = res {
+                warn!("write failed: {e}");
+                break;
+            }
+        }
+        debug!("writer task done");
+    });
+
+    // Heartbeat task.
+    {
+        let write_tx = write_tx.clone();
+        let agent_id = cfg.agent_id.clone();
+        let period = cfg.heartbeat_secs.max(1);
+        set.spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_secs(period));
+            t.tick().await; // first tick is immediate
+            loop {
+                t.tick().await;
+                let m = AgentMsg::Heartbeat {
+                    agent_id: agent_id.clone(),
+                    ts_ms: now_ms(),
+                    rss_kb: collect::current_rss_kb(),
+                };
+                if write_tx.send(m).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    // Batcher: events -> Batch frames (max 64 events or 1s window).
+    {
+        let write_tx = write_tx.clone();
+        let mut event_rx = event_rx;
+        set.spawn(async move {
+            let mut batch: Vec<Event> = Vec::with_capacity(64);
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    ev = event_rx.recv() => match ev {
+                        Some(ev) => {
+                            batch.push(ev);
+                            if batch.len() >= 64 {
+                                let events = std::mem::take(&mut batch);
+                                if write_tx.send(AgentMsg::Batch { events }).await.is_err() { break; }
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = tick.tick() => {
+                        if !batch.is_empty() {
+                            let events = std::mem::take(&mut batch);
+                            if write_tx.send(AgentMsg::Batch { events }).await.is_err() { break; }
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = write_tx.send(AgentMsg::Batch { events: batch }).await;
+            }
+        });
+    }
+
+    // Inventory: once at start, then every inventory_interval_secs (0 = once).
+    {
+        let cfg_inv = cfg.clone();
+        let tx = event_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(
+                cfg_inv.inventory_interval_secs.max(1),
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await; // skip the immediate first tick
+            loop {
+                let ev = Event {
+                    agent_id: cfg_inv.agent_id.clone(),
+                    kind: "inventory".to_string(),
+                    ts_ms: now_ms(),
+                    payload: collect::inventory_snapshot(&cfg_inv),
+                };
+                if tx.send(ev).await.is_err() {
+                    break;
+                }
+                if cfg_inv.inventory_interval_secs == 0 {
+                    break;
+                }
+                interval.tick().await;
+            }
+        });
+    }
+
+    // Log tailers.
+    let fim_tx = event_tx.clone();
+    collect::spawn_log_tailers(
+        cfg.agent_id.clone(),
+        cfg.log_files.clone(),
+        cfg.log_poll_ms,
+        event_tx,
+    );
+
+    // File-integrity monitoring (per-session; the watcher is recreated on
+    // reconnect, events during a reconnect gap are lost — same as log tailing).
+    if !cfg.fim_dirs.is_empty() {
+        if let Err(e) = crate::fim::spawn_fim(
+            cfg.agent_id.clone(),
+            cfg.fim_dirs.clone(),
+            cfg.fim_scan_secs,
+            fim_tx,
+        ) {
+            warn!("FIM setup failed: {e:#}");
+        }
+    }
+
+    // Hello + wait for ack.
+    write_tx
+        .send(AgentMsg::Hello {
+            agent_id: cfg.agent_id.clone(),
+            hostname: crate::enroll::hostname(),
+            version: PROTOCOL_VERSION,
+        })
+        .await
+        .context("writer task gone before Hello")?;
+    let mut reader = BufReader::new(rd);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        set.shutdown().await;
+        bail!("server closed the connection before ack");
+    }
+    match serde_json::from_str::<ServerMsg>(line.trim()) {
+        Ok(ServerMsg::HelloAck { .. }) => {}
+        Ok(ServerMsg::Error { message }) => {
+            set.shutdown().await;
+            bail!("server rejected agent: {message}");
+        }
+        Ok(other) => {
+            set.shutdown().await;
+            bail!("unexpected ack: {other:?}");
+        }
+        Err(e) => {
+            set.shutdown().await;
+            bail!("malformed ack: {e}");
+        }
+    }
+    info!("connected as agent {}", cfg.agent_id);
+
+    // Read loop: the server only pushes config/command/error frames today.
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        match reader.read_line(&mut buf).await {
+            Ok(0) => {
+                info!("server closed connection");
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!("read error: {e}");
+                break;
+            }
+        }
+        match serde_json::from_str::<ServerMsg>(buf.trim()) {
+            Ok(ServerMsg::Config { .. }) => info!("config push received (apply logic lands in M1)"),
+            Ok(ServerMsg::Command { name, .. }) => {
+                info!("command '{name}' received (execution lands in M5)")
+            }
+            Ok(ServerMsg::Error { message }) => warn!("server error: {message}"),
+            Ok(ServerMsg::HelloAck { .. }) => {}
+            Err(e) => warn!("malformed server message: {e}"),
+        }
+    }
+    set.shutdown().await;
+    Ok(())
+}
