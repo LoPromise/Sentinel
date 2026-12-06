@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::advisory;
 use crate::certs::Pki;
 use crate::db;
+use crate::debsecan;
 use crate::rules;
 
 #[derive(Clone)]
@@ -233,7 +234,7 @@ pub struct CvesQuery {
 }
 
 /// CVE findings for one agent: matches its latest package inventory against
-/// the stored distro advisories (server-side matching, agents stay thin).
+/// the stored debsecan feed (server-side matching, agents stay thin).
 async fn agent_cves(
     State(st): State<ApiState>,
     Path(id): Path<String>,
@@ -248,7 +249,7 @@ async fn agent_cves(
 
     let suites: Vec<String> = match q.suite {
         Some(s) if !s.is_empty() => s,
-        _ => advisory::stored_suites(&conn).unwrap_or_default(),
+        _ => debsecan::stored_suites(&conn).unwrap_or_default(),
     };
     if suites.is_empty() {
         return (
@@ -272,10 +273,10 @@ async fn agent_cves(
     let packages = payload_packages(&payload);
 
     let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
-    match advisory::match_packages(&conn, &packages, &suite_refs) {
+    match debsecan::match_debsecan(&conn, &packages, &suite_refs) {
         Ok(report) => {
             let feed_ms: Option<i64> =
-                advisory::get_feed_meta(&conn, "tracker_refreshed_ms").and_then(|v| v.parse().ok());
+                advisory::get_feed_meta(&conn, "debsecan_refreshed_ms").and_then(|v| v.parse().ok());
             Json(serde_json::json!({
                 "agent_id": id,
                 "suites": suite_refs,
@@ -289,27 +290,46 @@ async fn agent_cves(
             .into_response()
         }
         Err(e) => {
-            warn!("match_packages: {e}");
+            warn!("match_debsecan: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"match"}))).into_response()
         }
     }
 }
 
-/// Extract (name, version) pairs from an inventory payload.
-fn payload_packages(payload: &serde_json::Value) -> Vec<(String, String)> {
-    payload
+/// Extract installed packages from an inventory payload. The agent sends
+/// {"packages": {"manager": ..., "count": ..., "packages": [{name, version,
+/// source?, source_version?}]}}; a bare array under "packages" is accepted
+/// too (older/test payloads). Missing `source`/`source_version` fall back to
+/// the binary name/version, exactly like debsecan's own rate_system.
+fn payload_packages(payload: &serde_json::Value) -> Vec<debsecan::InstalledPkg> {
+    let arr = payload
         .get("packages")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|e| {
-                    let name = e.get("name")?.as_str()?.to_string();
-                    let version = e.get("version")?.as_str()?.to_string();
-                    Some((name, version))
+        .and_then(|p| p.get("packages"))
+        .or_else(|| payload.get("packages"))
+        .and_then(|p| p.as_array());
+    match arr {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|e| {
+                let name = e.get("name")?.as_str()?.to_string();
+                let version = e.get("version")?.as_str()?.to_string();
+                let source = e.get("source").and_then(|s| s.as_str()).map(str::to_string);
+                let source_version = e
+                    .get("source_version")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string);
+                let has_source_field = source.is_some();
+                Some(debsecan::InstalledPkg {
+                    name: name.clone(),
+                    version: version.clone(),
+                    source: source.unwrap_or(name),
+                    source_version: source_version.unwrap_or(version),
+                    has_source_field,
                 })
-                .collect()
-        })
-        .unwrap_or_default()
+            })
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 /// Fleet-wide CVE summary: one hit count per agent, computed from the latest
@@ -323,7 +343,7 @@ async fn cves_fleet(State(st): State<ApiState>) -> axum::response::Response {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
         }
     };
-    let suites = advisory::stored_suites(&conn).unwrap_or_default();
+    let suites = debsecan::stored_suites(&conn).unwrap_or_default();
     let mut cache = match st.cve_cache.lock() {
         Ok(c) => c,
         Err(_) => {
@@ -361,13 +381,13 @@ async fn cves_fleet(State(st): State<ApiState>) -> axum::response::Response {
             None => {
                 let packages = payload_packages(&payload);
                 let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
-                match advisory::match_packages(&conn, &packages, &suite_refs) {
+                match debsecan::match_debsecan(&conn, &packages, &suite_refs) {
                     Ok(report) => {
                         cache.insert(a.agent_id.clone(), (ts, report.hits.len()));
                         report.hits.len()
                     }
                     Err(e) => {
-                        warn!("cves_fleet match_packages({}): {e}", a.agent_id);
+                        warn!("cves_fleet match_debsecan({}): {e}", a.agent_id);
                         agents_out.push(serde_json::json!({"agent_id": a.agent_id, "cve_hits": null}));
                         continue;
                     }
@@ -679,9 +699,11 @@ async function toggleCves(id) {
     let html = `<div class="muted" style="margin:.3rem 0">${d.hit_count} CVE hit(s) across ${d.packages_checked} packages (suites: ${d.suites.join(', ')})` +
       (d.malformed_versions ? ` — ${d.malformed_versions} malformed version(s) skipped` : '') + '</div>';
     html += d.hits.length
-      ? '<table><thead><tr><th>CVE</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Urgency</th><th>Status</th></tr></thead><tbody>' +
+      ? '<table><thead><tr><th>CVE</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Urgency</th><th>CVSS</th><th>Status</th></tr></thead><tbody>' +
         d.hits.map(h => `<tr><td class="muted">${esc(h.cve)}</td><td>${esc(h.binary_pkg)}</td><td class="muted">${esc(h.installed)}</td>` +
-          `<td class="muted">${esc(h.fixed_version || '—')}</td><td><span class="sev sev-${esc(h.urgency || 'none')}">${esc(h.urgency || '—')}</span></td><td class="muted">${esc(h.status)}</td></tr>`).join('') +
+          `<td class="muted">${esc(h.fixed_version || '—')}</td><td><span class="sev sev-${esc(h.urgency || 'none')}">${esc(h.urgency || '—')}</span></td>` +
+          `<td class="muted">${h.nvd_score != null ? h.nvd_score.toFixed(1) + (h.nvd_severity ? ' ' + esc(h.nvd_severity) : '') : '—'}</td>` +
+          `<td class="muted">${esc(h.status)}</td></tr>`).join('') +
         '</tbody></table>'
       : '<div class="ok">No known CVEs for this agent\'s packages in the loaded suites.</div>';
     row.innerHTML = `<td colspan="5">${html}</td>`;

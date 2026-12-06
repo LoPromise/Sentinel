@@ -61,24 +61,33 @@ END;
 CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
     INSERT INTO events_fts(events_fts, rowid, payload) VALUES ('delete', old.id, old.payload);
 END;
-CREATE TABLE IF NOT EXISTS advisories (
-    source_pkg    TEXT NOT NULL,
-    cve           TEXT NOT NULL,
-    suite         TEXT NOT NULL,
-    status        TEXT NOT NULL DEFAULT '',
-    fixed_version TEXT NOT NULL DEFAULT '',
-    urgency       TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (source_pkg, cve, suite)
-);
-CREATE INDEX IF NOT EXISTS idx_advisories_src ON advisories(source_pkg, suite);
-CREATE TABLE IF NOT EXISTS pkg_source (
-    binary TEXT PRIMARY KEY,
-    source TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS feed_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS nvd_cve (
+    cve_id       TEXT PRIMARY KEY,
+    score        REAL,
+    severity     TEXT NOT NULL DEFAULT '',
+    vector       TEXT NOT NULL DEFAULT '',
+    published_ms INTEGER NOT NULL DEFAULT 0,
+    modified_ms  INTEGER NOT NULL DEFAULT 0,
+    description  TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS debsecan_vulns (
+    suite            TEXT NOT NULL,
+    pkg              TEXT NOT NULL,
+    cve              TEXT NOT NULL,
+    is_binary        INTEGER NOT NULL DEFAULT 0,
+    urgency          TEXT NOT NULL DEFAULT '',
+    remote           TEXT NOT NULL DEFAULT '',
+    fix_available    INTEGER NOT NULL DEFAULT 0,
+    unstable_version TEXT NOT NULL DEFAULT '',
+    other_versions   TEXT NOT NULL DEFAULT '',
+    description      TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (suite, pkg, cve)
+);
+CREATE INDEX IF NOT EXISTS idx_debsecan_pkg ON debsecan_vulns(pkg, suite);
 ";
 
 /// One queued event row (payload already serialized to JSON text).

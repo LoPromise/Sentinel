@@ -106,28 +106,112 @@ fn split_revision(v: &str) -> (&str, &str) {
     }
 }
 
-/// Validate a version string against dpkg's syntax rules (deb-version(5)):
-/// - if a `:` is present, the part before the FIRST `:` must be non-empty and
-///   all ASCII digits (the epoch);
-/// - if a `-` is present, the part after the LAST `-` must be non-empty
-///   (the revision).
+/// Validate a version string against dpkg's hard parse rules.
+///
+/// Faithful port of `parseversion()` (lib/dpkg/parsehelp.c). Only *hard
+/// errors* reject; dpkg's "does not start with digit" / "invalid character"
+/// cases are warnings and still compare, so they must NOT reject here.
+///
+/// `""` is a blank version: cmpversions special-cases it (and "<unknown>")
+/// before parsing, so it stays valid.
 pub fn is_valid_version(v: &str) -> bool {
-    if let Some(idx) = v.find(':') {
-        let ep = &v[..idx];
-        if ep.is_empty() || !ep.bytes().all(|b| b.is_ascii_digit()) {
+    // Blank versions never reach the parser; keep them valid.
+    if v.is_empty() {
+        return true;
+    }
+    let b = v.as_bytes();
+
+    // 1. Skip leading blanks; nothing left -> "version string is empty".
+    let mut i = 0usize;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    if i >= b.len() {
+        return false;
+    }
+
+    // 2. `end` = first blank after the start (or NUL). Any non-blank after
+    //    skipping blanks -> "version string has embedded spaces".
+    let mut end = i;
+    while end < b.len() && b[end] != b' ' && b[end] != b'\t' {
+        end += 1;
+    }
+    let mut ptr = end;
+    while ptr < b.len() && (b[ptr] == b' ' || b[ptr] == b'\t') {
+        ptr += 1;
+    }
+    if ptr < b.len() {
+        return false;
+    }
+    let token = &b[i..end];
+
+    // 3. Epoch: strtol semantics on the part before the FIRST ':'.
+    let version_part: &[u8];
+    if let Some(ci) = token.iter().position(|&c| c == b':') {
+        let mut j = 0usize;
+        let mut neg = false;
+        if j < token.len() && (token[j] == b'+' || token[j] == b'-') {
+            neg = token[j] == b'-';
+            j += 1;
+        }
+        let digits_start = j;
+        let mut val: i64 = 0i64;
+        let mut too_big = false;
+        while j < token.len() && token[j].is_ascii_digit() {
+            val = val
+                .saturating_mul(10)
+                .saturating_add((token[j] - b'0') as i64);
+            if val > i32::MAX as i64 {
+                too_big = true;
+            }
+            j += 1;
+        }
+        // No digits at all -> "epoch in version is empty".
+        if j == digits_start {
             return false;
         }
-    }
-    if let Some(idx) = v.rfind('-') {
-        if idx + 1 >= v.len() {
+        // Digit run must end exactly at the colon -> "epoch not a number".
+        if ci != j {
             return false;
         }
+        // strtol accepts a leading '-' but dpkg rejects a negative epoch.
+        if neg && val != 0 {
+            return false;
+        }
+        if too_big {
+            return false;
+        }
+        // Something must follow the colon -> "nothing after colon in version".
+        if ci + 1 >= token.len() {
+            return false;
+        }
+        version_part = &token[ci + 1..];
+    } else {
+        version_part = token;
     }
-    true
+
+    // 4. Revision: split the version part at the LAST '-'.
+    if let Some(hi) = version_part.iter().rposition(|&c| c == b'-') {
+        // Empty revision -> "revision number is empty".
+        if hi + 1 >= version_part.len() {
+            return false;
+        }
+        // Hyphen at position 0 -> empty version -> "version number is empty".
+        if hi == 0 {
+            return false;
+        }
+        true
+    } else {
+        // No hyphen: the whole (non-empty) version part is the version.
+        true
+    }
 }
 
 /// Strict comparison: returns None for version strings dpkg would reject.
 /// Use this for advisory data from external feeds.
+// The server bin validates via is_valid_version + dpkg_vercmp separately;
+// this convenience wrapper is exercised by examples and tests.
+#[allow(dead_code)]
 pub fn try_dpkg_vercmp(a: &str, b: &str) -> Option<Ordering> {
     if !is_valid_version(a) || !is_valid_version(b) {
         return None;
@@ -146,6 +230,17 @@ fn cmp_epoch(a: &str, b: &str) -> Ordering {
 
 /// Full dpkg version comparison: `dpkg_vercmp("1:1.0-2", "1.0-3")`.
 pub fn dpkg_vercmp(a: &str, b: &str) -> Ordering {
+    // cmpversions special-cases blank versions ("" / "<unknown>") before
+    // parsing: a blank sorts before every informative version.
+    let a_blank = a.is_empty() || a == "<unknown>";
+    let b_blank = b.is_empty() || b == "<unknown>";
+    if a_blank || b_blank {
+        return match (a_blank, b_blank) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+    }
     if a == b {
         return Ordering::Equal;
     }
@@ -248,7 +343,11 @@ mod tests {
     #[test]
     fn char_ordering() {
         // dpkg order: '~' < digits/end < letters < punctuation(+256)
-        lt("~", ""); // tilde before end of string
+        // NB: a fully empty version never reaches verrevcmp — dpkg's
+        // cmpversions special-cases blank ("")/unknown versions and sorts
+        // them before every informative version, including "~". Verified
+        // against real dpkg 1.22.22: `'' lt '~'` true, `'~' lt ''` false.
+        gt("~", ""); // empty version sorts before everything (special case)
         lt("", "a"); // end of string before letters (order 0 < 97)
         gt("a", "0"); // hmm — digits order 0, letters 97: letters > digits
         lt("A", "a"); // ASCII ordering among letters

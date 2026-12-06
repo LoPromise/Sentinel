@@ -9,7 +9,9 @@ mod api;
 mod certs;
 mod config;
 mod db;
+mod debsecan;
 mod dpkgver;
+mod nvd;
 mod rules;
 mod tls_listener;
 
@@ -75,7 +77,8 @@ enum Cmd {
         data_dir: Option<PathBuf>,
     },
     /// Download + ingest distro vulnerability feeds (Debian Security Tracker
-    /// and the binary Packages index) into the advisory tables
+    /// and the binary Packages index) into the advisory tables, plus the NVD
+    /// CVE feed for CVSS enrichment
     RefreshFeeds {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -84,20 +87,23 @@ enum Cmd {
         /// Distro suites to track (repeatable). Default: trixie
         #[arg(long = "suite")]
         suites: Vec<String>,
-        /// Offline: read the tracker JSON from this file instead of downloading
+        /// Offline: read plain (uncompressed) NVD JSON from this file
         #[arg(long)]
-        tracker_file: Option<PathBuf>,
-        /// Offline: read the gzipped Packages index from this file
+        nvd_file: Option<PathBuf>,
+        /// Override the NVD feed URL (default: nvdcve-2.0-modified.json.gz)
         #[arg(long)]
-        packages_file: Option<PathBuf>,
-        /// Override the tracker URL
+        nvd_url: Option<String>,
+        /// Skip the NVD feed (distro feeds only)
         #[arg(long)]
-        tracker_url: Option<String>,
-        /// Override the Packages index URL
+        no_nvd: bool,
+        /// Offline: read the curated debsecan feed (zlib or plain) from this file
         #[arg(long)]
-        packages_url: Option<String>,
+        debsecan_file: Option<PathBuf>,
+        /// Override the debsecan feed URL (default: tracker/debsecan/release/1/<suite>)
+        #[arg(long)]
+        debsecan_url: Option<String>,
     },
-    /// Match installed packages against stored advisories; print CVE hits
+    /// Match installed packages against the stored debsecan feed; print CVE hits
     Cves {
         #[arg(short, long)]
         config: Option<PathBuf>,
@@ -125,8 +131,8 @@ async fn main() -> Result<()> {
         }
         Cmd::NewKey { config, data_dir, uses } => new_key(config, data_dir, uses),
         Cmd::CheckRules { rules_dir, config, data_dir } => check_rules(rules_dir, config, data_dir),
-        Cmd::RefreshFeeds { config, data_dir, suites, tracker_file, packages_file, tracker_url, packages_url } => {
-            refresh_feeds(config, data_dir, suites, tracker_file, packages_file, tracker_url, packages_url)
+        Cmd::RefreshFeeds { config, data_dir, suites, nvd_file, nvd_url, no_nvd, debsecan_file, debsecan_url } => {
+            refresh_feeds(config, data_dir, suites, nvd_file, nvd_url, no_nvd, debsecan_file, debsecan_url)
         }
         Cmd::Cves { config, data_dir, agent_id, dpkg_status, suites } => {
             cves_cmd(config, data_dir, agent_id, dpkg_status, suites)
@@ -393,19 +399,8 @@ fn default_suites(suites: Vec<String>) -> Vec<String> {
     }
 }
 
-/// ureq caps convenience body readers at 10 MB by default; the tracker feed
-/// is ~97 MB, so raise the limit explicitly.
-fn http_get_text(url: &str) -> Result<String> {
-    let mut resp = ureq::get(url).call().with_context(|| format!("GET {url}"))?;
-    let body = resp
-        .body_mut()
-        .with_config()
-        .limit(256 * 1024 * 1024)
-        .read_to_string()
-        .context("reading response body")?;
-    Ok(body)
-}
-
+/// ureq caps convenience body readers at 10 MB by default; the NVD feed can
+/// exceed that, so raise the limit explicitly.
 fn http_get_vec(url: &str, limit_mb: u64) -> Result<Vec<u8>> {
     let mut resp = ureq::get(url).call().with_context(|| format!("GET {url}"))?;
     let bytes = resp
@@ -421,71 +416,86 @@ fn refresh_feeds(
     config: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     suites: Vec<String>,
-    tracker_file: Option<PathBuf>,
-    packages_file: Option<PathBuf>,
-    tracker_url: Option<String>,
-    packages_url: Option<String>,
+    nvd_file: Option<PathBuf>,
+    nvd_url: Option<String>,
+    no_nvd: bool,
+    debsecan_file: Option<PathBuf>,
+    debsecan_url: Option<String>,
 ) -> Result<()> {
     let cfg = load_config(config, data_dir, None, None)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
     let mut conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
 
     let suites = default_suites(suites);
-    let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
 
-    // --- Debian Security Tracker JSON ---
-    let tracker_json = match tracker_file {
-        Some(p) => std::fs::read_to_string(&p)
-            .with_context(|| format!("reading tracker file {}", p.display()))?,
-        None => {
-            let url = tracker_url.unwrap_or_else(|| {
-                "https://security-tracker.debian.org/tracker/data/json".to_string()
-            });
-            eprintln!("downloading {url} ...");
-            http_get_text(&url)?
-        }
-    };
-    let rows = advisory::parse_tracker_feed(&tracker_json)?;
-    let stored = advisory::store_advisories(&mut conn, &rows, &suite_refs)?;
-    advisory::set_feed_meta(&conn, "tracker_refreshed_ms", &now_ms().to_string())?;
-    advisory::set_feed_meta(&conn, "tracker_rows_parsed", &rows.len().to_string())?;
-    advisory::set_feed_meta(&conn, "advisories_stored", &stored.to_string())?;
+    // --- Debian curated debsecan feed (the M2 matching source) ---
     advisory::set_feed_meta(&conn, "suites", &suites.join(","))?;
-    eprintln!(
-        "advisories: {} rows parsed, {} stored for [{}]",
-        rows.len(),
-        stored,
-        suites.join(", ")
-    );
+    let mut debsecan_total = 0usize;
+    for suite in &suites {
+        let n = match &debsecan_file {
+            Some(p) => {
+                let bytes = std::fs::read(p)
+                    .with_context(|| format!("reading debsecan file {}", p.display()))?;
+                let feed = debsecan::parse_debsecan_feed(&bytes)?;
+                debsecan::store_debsecan(&mut conn, suite, &feed)?
+            }
+            None => {
+                let url = debsecan_url
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "https://security-tracker.debian.org/tracker/debsecan/release/1/{suite}"
+                            .to_string()
+                    })
+                    .replace("{suite}", suite);
+                eprintln!("downloading {url} ...");
+                let bytes = http_get_vec(&url, 32)?;
+                let feed = debsecan::parse_debsecan_feed(&bytes)?;
+                debsecan::store_debsecan(&mut conn, suite, &feed)?
+            }
+        };
+        eprintln!("debsecan: {} vulnerabilities stored for {suite}", n);
+        debsecan_total += n;
+        advisory::set_feed_meta(&conn, "debsecan_refreshed_ms", &now_ms().to_string())?;
+        advisory::set_feed_meta(&conn, "debsecan_rows", &n.to_string())?;
+    }
 
-    // --- binary -> source mapping (Packages index, gzipped) ---
-    if let Some(p) = packages_file {
-        let f = std::fs::File::open(&p)
-            .with_context(|| format!("reading packages file {}", p.display()))?;
-        let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(f));
-        let map = advisory::parse_packages_index(std::io::BufReader::new(gz))?;
-        let n = advisory::store_pkg_source(&mut conn, &map)?;
-        eprintln!("pkg_source: {} binary->source mappings (from {})", n, p.display());
-        advisory::set_feed_meta(&conn, "pkg_source_refreshed_ms", &now_ms().to_string())?;
+    // --- NVD CVE metadata (CVSS enrichment; secondary source) ---
+    let mut nvd_stored = 0usize;
+    if no_nvd {
+        eprintln!("nvd: skipped (--no-nvd)");
     } else {
-        for suite in &suites {
-            let url = packages_url.clone().unwrap_or_else(|| {
-                format!(
-                    "https://deb.debian.org/debian/dists/{suite}/main/binary-amd64/Packages.gz"
-                )
-            });
-            eprintln!("downloading {url} ...");
-            let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(http_get_vec(&url, 64)?));
-            let map = advisory::parse_packages_index(std::io::BufReader::new(gz))?;
-            let n = advisory::store_pkg_source(&mut conn, &map)?;
-            eprintln!("pkg_source: {} binary->source mappings ({suite})", n);
-        }
-        advisory::set_feed_meta(&conn, "pkg_source_refreshed_ms", &now_ms().to_string())?;
+        let parsed = match nvd_file {
+            Some(p) => {
+                let f = std::fs::File::open(&p)
+                    .with_context(|| format!("reading NVD file {}", p.display()))?;
+                nvd::parse_nvd_feed(std::io::BufReader::new(f))?
+            }
+            None => {
+                let url = nvd_url.unwrap_or_else(|| {
+                    "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-modified.json.gz".to_string()
+                });
+                eprintln!("downloading {url} ...");
+                let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::new(std::io::Cursor::new(
+                    http_get_vec(&url, 256)?,
+                )));
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut gz, &mut s).context("decompressing NVD feed")?;
+                nvd::parse_nvd_feed(std::io::Cursor::new(s))?
+            }
+        };
+        nvd_stored = nvd::store_nvd(&mut conn, &parsed.rows)?;
+        advisory::set_feed_meta(&conn, "nvd_refreshed_ms", &now_ms().to_string())?;
+        advisory::set_feed_meta(&conn, "nvd_rows", &nvd_stored.to_string())?;
+        eprintln!(
+            "nvd: {} CVEs stored ({} rejected skipped)",
+            nvd_stored, parsed.rejected
+        );
     }
 
     println!(
-        "OK: feeds refreshed - {} advisories stored, suites: {}",
-        stored,
+        "OK: feeds refreshed - {} debsecan vulnerabilities, {} nvd CVEs, suites: {}",
+        debsecan_total,
+        nvd_stored,
         suites.join(", ")
     );
     Ok(())
@@ -503,8 +513,8 @@ fn cves_cmd(
     let suites = default_suites(suites);
     let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
 
-    let packages: Vec<(String, String)> = if let Some(p) = dpkg_status {
-        advisory::parse_dpkg_status(
+    let packages: Vec<debsecan::InstalledPkg> = if let Some(p) = dpkg_status {
+        debsecan::parse_dpkg_status_source(
             &std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?,
         )
     } else if let Some(id) = agent_id {
@@ -517,20 +527,28 @@ fn cves_cmd(
             .with_context(|| "inventory payload has no packages.packages array")?;
         arr.iter()
             .filter_map(|p| {
-                Some((
-                    p.get("name")?.as_str()?.to_string(),
-                    p.get("version")?.as_str()?.to_string(),
-                ))
+                let name = p.get("name")?.as_str()?.to_string();
+                let version = p.get("version")?.as_str()?.to_string();
+                // Agent inventory does not carry the dpkg Source field yet, so
+                // the source package falls back to the binary name (debsecan
+                // does the same when a stanza has no Source: field).
+                Some(debsecan::InstalledPkg {
+                    source: name.clone(),
+                    source_version: version.clone(),
+                    has_source_field: false,
+                    name,
+                    version,
+                })
             })
             .collect()
     } else {
         bail!("give --agent-id <id> or --dpkg-status <file>");
     };
 
-    let rep = advisory::match_packages(&conn, &packages, &suite_refs)?;
+    let rep = debsecan::match_debsecan(&conn, &packages, &suite_refs)?;
     println!(
-        "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {}",
-        "CVE", "SOURCE", "BINARY", "INSTALLED", "FIXED", "URGENCY", "STATUS"
+        "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {:<12} {}",
+        "CVE", "SOURCE", "BINARY", "INSTALLED", "FIXED", "URGENCY", "CVSS", "STATUS"
     );
     for h in &rep.hits {
         let fixed = if h.fixed_version.is_empty() {
@@ -538,9 +556,14 @@ fn cves_cmd(
         } else {
             h.fixed_version.clone()
         };
+        let cvss = match (h.nvd_score, h.nvd_severity.as_deref()) {
+            (Some(s), Some(sev)) => format!("{s:.1} {sev}"),
+            (Some(s), None) => format!("{s:.1}"),
+            _ => "-".to_string(),
+        };
         println!(
-            "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {}",
-            h.cve, h.source_pkg, h.binary_pkg, h.installed, fixed, h.urgency, h.status
+            "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {:<12} {}",
+            h.cve, h.source_pkg, h.binary_pkg, h.installed, fixed, h.urgency, cvss, h.status
         );
     }
     println!("---");

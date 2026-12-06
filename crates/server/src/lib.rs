@@ -4,4 +4,6 @@
 
 pub mod advisory;
 pub mod db;
+pub mod debsecan;
 pub mod dpkgver;
+pub mod nvd;

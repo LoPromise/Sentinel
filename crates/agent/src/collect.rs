@@ -96,33 +96,61 @@ pub fn packages_snapshot() -> Value {
             manager = "dpkg";
             let mut name = None;
             let mut version = None;
+            let mut source = None;
             let mut installed = false;
             for line in s.lines() {
                 if line.is_empty() {
+                    let src = source.take();
                     if let (Some(n), Some(v)) = (name.take(), version.take()) {
                         if installed && out.len() < MAX_PACKAGES {
-                            out.push(json!({ "name": n, "version": v }));
+                            push_dpkg_pkg(&mut out, n, v, src);
                         }
-                        installed = false;
                     }
+                    installed = false;
                     continue;
                 }
                 if let Some(v) = line.strip_prefix("Package: ") {
                     name = Some(v.trim().to_string());
                 } else if let Some(v) = line.strip_prefix("Version: ") {
                     version = Some(v.trim().to_string());
+                } else if let Some(v) = line.strip_prefix("Source: ") {
+                    // debsecan matches on the source package; the field is
+                    // either "name" or "name (version)"
+                    source = Some(v.trim().to_string());
                 } else if let Some(v) = line.strip_prefix("Status: ") {
                     installed = v.contains("install ok installed");
                 }
             }
             if let (Some(n), Some(v)) = (name, version) {
                 if installed && out.len() < MAX_PACKAGES {
-                    out.push(json!({ "name": n, "version": v }));
+                    push_dpkg_pkg(&mut out, n, v, source);
                 }
             }
         }
     }
     json!({ "manager": manager, "count": out.len(), "packages": out })
+}
+
+/// Emit one installed-package entry. `source` is the raw dpkg `Source:`
+/// field value; absent means the binary maps to itself (debsecan's
+/// rate_system fallback). "name (version)" splits into source + source
+/// version, which is what the server's debsecan matcher consumes.
+fn push_dpkg_pkg(out: &mut Vec<Value>, name: String, version: String, source: Option<String>) {
+    match source {
+        Some(s) => {
+            if let Some((sname, sver)) = s.split_once(" (") {
+                out.push(json!({
+                    "name": name,
+                    "version": version,
+                    "source": sname,
+                    "source_version": sver.strip_suffix(')').unwrap_or(sver),
+                }));
+            } else {
+                out.push(json!({ "name": name, "version": version, "source": s }));
+            }
+        }
+        None => out.push(json!({ "name": name, "version": version })),
+    }
 }
 
 /// TCP sockets from /proc/net/tcp{,6}: LISTEN + ESTABLISHED, with best-effort
