@@ -27,6 +27,7 @@ pub fn spawn_fim(
     dirs: Vec<String>,
     scan_secs: u64,
     tx: mpsc::Sender<Event>,
+    scan_tx: mpsc::Sender<String>,
 ) -> Result<()> {
     // --- real-time watcher -------------------------------------------------
     let (std_tx, std_rx) = std_mpsc::channel::<notify::Result<notify::Event>>();
@@ -44,6 +45,8 @@ pub fn spawn_fim(
     // clones for the optional scan task (the originals move into the bridge)
     let tx2 = tx.clone();
     let id2 = agent_id.clone();
+    // M3: clone for the watcher thread's scan-upload handoff
+    let scan_tx2 = scan_tx.clone();
 
     // bridge std watcher thread -> tokio channel; the watcher object is moved
     // in here and kept alive for the lifetime of the thread.
@@ -71,6 +74,12 @@ pub fn spawn_fim(
                 seen.insert(key.clone(), now);
                 if seen.len() > 4096 {
                     seen.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                }
+                // M3: created/modified files are flagged for server-side scanning
+                if action == "created" || action == "modified" {
+                    if scan_tx2.try_send(key.clone()).is_err() {
+                        tracing::warn!("FIM: scan channel full, dropping");
+                    }
                 }
                 let event = Event {
                     agent_id: agent_id.clone(),

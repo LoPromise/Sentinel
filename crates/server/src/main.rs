@@ -13,6 +13,7 @@ mod debsecan;
 mod dpkgver;
 mod nvd;
 mod rules;
+mod scanner;
 mod tls_listener;
 
 use std::net::SocketAddr;
@@ -34,6 +35,37 @@ use config::ServerConfig;
 /// on first run so operators can edit them.
 const DEFAULT_DECODERS: &str = include_str!("../../../rules/decoders.toml");
 const DEFAULT_RULES: &str = include_str!("../../../rules/rules.toml");
+
+/// Default YARA rule shipped with the binary: the EICAR test file detector.
+/// Installed into <data_dir>/malware/ on first run so the FIM->scan path is
+/// testable out of the box (PLAN.md success criterion 3). Harmless: it only
+/// matches the standard EICAR signature, never real malware.
+const DEFAULT_EICAR_YAR: &str = r#"rule EICAR_Antivirus_Test_File
+{
+    meta:
+        description = "Detects the EICAR antivirus test file"
+        author = "sentinel"
+    strings:
+        $eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    condition:
+        $eicar
+}
+"#;
+
+/// Default IOC list template (empty). Operators add [[hashes]] / [[strings]]
+/// entries; see scanner.rs for the on-disk shape.
+const DEFAULT_IOCS_TOML: &str = r#"# Sentinel IOC lists (M3). Matched server-side with aho-corasick.
+#
+# [[hashes]]  sha256 hex digests of known-bad files.
+# [[strings]] literal byte sequences looked for inside uploaded files.
+#
+# Example:
+# [[hashes]]
+# sha256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f"
+# label = "eicar-test-file"
+hashes = []
+strings = []
+"#;
 
 #[derive(Parser, Debug)]
 #[command(name = "sentinel-server", version, about = "Sentinel security server (Wazuh replacement)")]
@@ -189,6 +221,20 @@ async fn run(
         rules.rules.len()
     );
 
+    // --- M3: malware dir (YARA rules + IOCs, installed defaults on first run) ---
+    let malware_dir = cfg.data_dir.join("malware");
+    install_default_malware(&malware_dir)?;
+    let scanner = Arc::new(
+        scanner::YaraScanner::load(&malware_dir)
+            .context("loading YARA rules / IOC lists (fix the files or check malware/)")?,
+    );
+    info!(
+        "malware dir {} ({} yara rules, {} ioc hashes)",
+        malware_dir.display(),
+        scanner.rule_count(),
+        scanner.ioc_hash_count()
+    );
+
     // --- live broadcast (dashboard websocket) ---
     let (ws_tx, _) = broadcast::channel::<String>(1024);
 
@@ -217,6 +263,7 @@ async fn run(
         db: Arc::clone(&db),
         db_tx: db_tx.clone(),
         rules: Arc::clone(&rules),
+        scanner: Arc::clone(&scanner),
         ws_tx: ws_tx.clone(),
     };
     tokio::spawn(port.run(agent_listener));
@@ -282,6 +329,23 @@ fn install_default_rules(rules_dir: &std::path::Path) -> Result<()> {
     if !rul.exists() {
         std::fs::write(&rul, DEFAULT_RULES)
             .with_context(|| format!("writing {}", rul.display()))?;
+    }
+    Ok(())
+}
+
+/// Copy the shipped default malware-detection files into the malware dir if
+/// they are not there yet (first run). Existing files are never touched.
+fn install_default_malware(malware_dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(malware_dir)?;
+    let yar = malware_dir.join("eicar.yar");
+    if !yar.exists() {
+        std::fs::write(&yar, DEFAULT_EICAR_YAR)
+            .with_context(|| format!("writing {}", yar.display()))?;
+    }
+    let iocs = malware_dir.join("iocs.toml");
+    if !iocs.exists() {
+        std::fs::write(&iocs, DEFAULT_IOCS_TOML)
+            .with_context(|| format!("writing {}", iocs.display()))?;
     }
     Ok(())
 }

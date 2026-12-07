@@ -7,6 +7,7 @@ mod config;
 mod enroll;
 mod fim;
 mod runtime;
+mod scanner;
 mod tls;
 
 use std::path::PathBuf;

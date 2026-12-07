@@ -61,7 +61,15 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
     let (rd, wr) = tokio::io::split(stream);
     let (write_tx, mut write_rx) = mpsc::channel::<AgentMsg>(256);
     let (event_tx, event_rx) = mpsc::channel::<Event>(8192);
+    // M3: FIM-flagged paths go here; the uploader streams them to the server.
+    let (scan_tx, scan_rx) = mpsc::channel::<String>(64);
     let mut set = tokio::task::JoinSet::new();
+
+    // M3 scan uploader: lives and dies with this session's JoinSet.
+    {
+        let up_tx = write_tx.clone();
+        set.spawn(async move { crate::scanner::upload_loop(up_tx, scan_rx).await });
+    }
 
     // Writer task: everything serialized goes to the socket.
     set.spawn(async move {
@@ -189,6 +197,7 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
             cfg.fim_dirs.clone(),
             cfg.fim_scan_secs,
             fim_tx,
+            scan_tx,
         ) {
             warn!("FIM setup failed: {e:#}");
         }
@@ -249,7 +258,14 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
             }
             Ok(ServerMsg::Error { message }) => warn!("server error: {message}"),
             Ok(ServerMsg::HelloAck { .. }) => {}
-            Err(e) => warn!("malformed server message: {e}"),
+            Ok(ServerMsg::ScanVerdict { scan_id, verdict, detail }) => {
+                match verdict.as_str() {
+                    "hit" => warn!(scan_id = %scan_id, "MALWARE DETECTED: {detail}"),
+                    "error" => warn!(scan_id = %scan_id, "scan error: {detail}"),
+                    _ => info!(scan_id = %scan_id, "scan clean"),
+                }
+            }
+            Err(e) => warn!( "malformed server message: {e}"),
         }
     }
     set.shutdown().await;

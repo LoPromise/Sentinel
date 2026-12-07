@@ -3,9 +3,11 @@
 //! Each agent connection: TLS handshake (client cert required, verified
 //! against the sentinel CA) → Hello (identity + protocol version) →
 //! CN/agent_id binding check → NDJSON event/heartbeat stream.
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::Connection;
 use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ServerMsg};
 use serde_json::Value;
@@ -16,8 +18,9 @@ use tokio_rustls::server::{TlsAcceptor, TlsStream};
 use tracing::{debug, info, warn};
 use x509_parser::parse_x509_certificate;
 
-use crate::db::{self, AlertIn, DbWrite, StoredRow};
+use crate::db::{self, AlertIn, DbWrite, MalwareScanIn, StoredRow};
 use crate::rules::{self, AlertCandidate};
+use crate::scanner;
 
 const MAX_LINE_BYTES: usize = 1 << 20; // 1 MiB per NDJSON message
 
@@ -27,8 +30,18 @@ pub struct AgentPort {
     pub db: Arc<Mutex<Connection>>,
     pub db_tx: mpsc::Sender<DbWrite>,
     pub rules: Arc<rules::RuleSet>,
+    /// M3 malware scanner (YARA + IOCs), shared across connections.
+    pub scanner: Arc<scanner::YaraScanner>,
     /// Live alert/agent broadcasts for the dashboard WebSocket.
     pub ws_tx: tokio::sync::broadcast::Sender<String>,
+}
+
+/// Per-connection state for an in-flight file upload awaiting ScanComplete.
+struct Upload {
+    path: String,
+    /// Size the agent declared in ScanRequest; verified on completion.
+    declared: u64,
+    buf: Vec<u8>,
 }
 
 impl AgentPort {
@@ -110,6 +123,9 @@ impl AgentPort {
         info!(agent = %agent_id, %cn, "agent connected");
         self.broadcast_agent(&agent_id, "connected");
 
+        // In-flight malware uploads for this connection (M3).
+        let mut uploads: HashMap<String, Upload> = HashMap::new();
+
         // 4. Stream loop.
         loop {
             let line = match read_line(&mut reader).await {
@@ -140,6 +156,35 @@ impl AgentPort {
                         ts_ms,
                         rss_kb,
                     }).await;
+                }
+                Ok(AgentMsg::ScanRequest { scan_id, path, size }) => {
+                    uploads.insert(
+                        scan_id,
+                        Upload { path, declared: size, buf: Vec::new() },
+                    );
+                    debug!(agent = %agent_id, "scan upload started");
+                }
+                Ok(AgentMsg::ScanChunk { scan_id, data, .. }) => {
+                    // TCP preserves order, so chunks append as they arrive.
+                    if let Some(up) = uploads.get_mut(&scan_id) {
+                        const MAX_UPLOAD: u64 = 64 * 1024 * 1024;
+                        match B64.decode(data.as_bytes()) {
+                            Ok(bytes) => {
+                                if up.buf.len() as u64 + bytes.len() as u64 > MAX_UPLOAD {
+                                    warn!(agent = %agent_id, "upload exceeds 64 MiB cap, dropping");
+                                    uploads.remove(&scan_id);
+                                } else {
+                                    up.buf.extend_from_slice(&bytes);
+                                }
+                            }
+                            Err(e) => warn!(agent = %agent_id, "bad base64 in scan chunk: {e}"),
+                        }
+                    }
+                }
+                Ok(AgentMsg::ScanComplete { scan_id }) => {
+                    if let Some(up) = uploads.remove(&scan_id) {
+                        self.finish_scan(&agent_id, &mut writer, scan_id, up).await;
+                    }
                 }
                 Ok(other) => debug!(agent = %agent_id, "unexpected message: {other:?}"),
                 Err(e) => warn!(agent = %agent_id, "malformed message: {e}"),
@@ -211,6 +256,96 @@ impl AgentPort {
                 "ts_ms": a.ts_ms,
             });
             let _ = self.ws_tx.send(msg.to_string());
+        }
+    }
+
+    /// Reassemble-verify, hash, scan, and report one uploaded file (M3).
+    /// Runs inline on this connection's task: homelab files are small and the
+    /// YARA timeout caps worst-case work; this never blocks other agents.
+    async fn finish_scan<W>(
+        &self,
+        agent_id: &str,
+        writer: &mut W,
+        scan_id: String,
+        up: Upload,
+    ) where
+        W: AsyncWriteExt + Unpin,
+    {
+        let Upload { path, declared, buf } = up;
+        let ts_ms = sentinel_common::now_ms() as i64;
+
+        // The agent declared a size; verify what actually arrived.
+        if buf.len() as u64 != declared {
+            let detail = format!("size mismatch: declared {declared}, received {}", buf.len());
+            warn!(agent = %agent_id, scan_id = %scan_id, "{detail}");
+            let _ = send_msg(writer, &ServerMsg::ScanVerdict {
+                scan_id: scan_id.clone(),
+                verdict: "error".into(),
+                detail,
+            }).await;
+            let _ = self.db_tx.try_send(DbWrite::MalwareScan(MalwareScanIn {
+                agent_id: agent_id.to_string(),
+                scan_id,
+                path,
+                size: buf.len() as u64,
+                sha256: String::new(),
+                verdict: "error".into(),
+                hits: "[]".into(),
+                ts_ms,
+            }));
+            return;
+        }
+
+        let sha256 = scanner::YaraScanner::sha256_hex(&buf);
+        let hits: Vec<scanner::ScanHit> = self.scanner.scan(&buf, &sha256);
+        let verdict = if hits.is_empty() { "clean" } else { "hit" };
+        let detail = if hits.is_empty() {
+            "no detections".to_string()
+        } else {
+            hits.iter().map(|h| h.rule.clone()).collect::<Vec<_>>().join(", ")
+        };
+        debug!(agent = %agent_id, scan_id = %scan_id, verdict, sha256 = %sha256, "scan complete");
+
+        let _ = send_msg(writer, &ServerMsg::ScanVerdict {
+            scan_id: scan_id.clone(),
+            verdict: verdict.to_string(),
+            detail: detail.clone(),
+        }).await;
+
+        let hits_json = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into());
+        let _ = self.db_tx.try_send(DbWrite::MalwareScan(MalwareScanIn {
+            agent_id: agent_id.to_string(),
+            scan_id,
+            path,
+            size: buf.len() as u64,
+            sha256: sha256.clone(),
+            verdict: verdict.to_string(),
+            hits: hits_json,
+            ts_ms,
+        }));
+
+        // A hit also raises a critical dashboard alert.
+        if verdict == "hit" {
+            let alert = AlertIn {
+                agent_id: agent_id.to_string(),
+                rule_id: 0, // reserved: 0 = malware alert (not a rules.toml rule)
+                level: 15,
+                group: "malware".into(),
+                description: format!("malware scan hit: {detail}"),
+                mitre: "[]".into(),
+                dedup_key: format!("malware:{sha256}"),
+                payload: serde_json::json!({
+                    "verdict": verdict,
+                    "detail": detail,
+                    "hits": hits,
+                }).to_string(),
+                ts_ms,
+                window_ms: 3_600_000, // dedupe repeat scans of the same file for 1 h
+            };
+            self.broadcast_alerts(&[alert.clone()]);
+            if let Err(e) = self.db_tx.try_send(DbWrite::Alerts { alerts: vec![alert] }) {
+                warn!("alert channel saturated or closed: {e}");
+            }
         }
     }
 }

@@ -58,6 +58,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/agents/{id}/cves", get(agent_cves))
         .route("/api/v1/cves/fleet", get(cves_fleet))
         .route("/api/v1/alerts", get(alerts))
+        .route("/api/v1/malware/scans", get(malware_scans))
         .route("/api/v1/search", get(search))
         .route("/api/v1/rules", get(get_rules))
         .route("/api/v1/ws", get(ws))
@@ -431,6 +432,38 @@ async fn alerts(
         }
         Err(e) => {
             warn!("list_alerts: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    }
+}
+
+/// Recent malware scans (M3): newest first, optionally filtered by agent.
+#[derive(Debug, Deserialize)]
+pub struct MalwareScansQuery {
+    pub limit: Option<i64>,
+    pub agent: Option<String>,
+}
+
+async fn malware_scans(
+    State(st): State<ApiState>,
+    Query(q): Query<MalwareScansQuery>,
+) -> axum::response::Response {
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    match db::list_malware_scans(&conn, limit) {
+        Ok(mut rows) => {
+            if let Some(a) = q.agent.as_deref() {
+                rows.retain(|r| r.agent_id == a);
+            }
+            Json(rows).into_response()
+        }
+        Err(e) => {
+            warn!("list_malware_scans: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
         }
     }

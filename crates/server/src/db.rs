@@ -88,6 +88,19 @@ CREATE TABLE IF NOT EXISTS debsecan_vulns (
     PRIMARY KEY (suite, pkg, cve)
 );
 CREATE INDEX IF NOT EXISTS idx_debsecan_pkg ON debsecan_vulns(pkg, suite);
+CREATE TABLE IF NOT EXISTS malware_scans (
+    id          INTEGER PRIMARY KEY,
+    agent_id    TEXT NOT NULL,
+    scan_id     TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    size        INTEGER NOT NULL DEFAULT 0,
+    sha256      TEXT NOT NULL DEFAULT '',
+    verdict     TEXT NOT NULL,
+    hits        TEXT NOT NULL DEFAULT '[]',
+    ts_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_malware_ts ON malware_scans(ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_malware_verdict ON malware_scans(verdict);
 ";
 
 /// One queued event row (payload already serialized to JSON text).
@@ -119,6 +132,23 @@ pub enum DbWrite {
     Events { agent_id: String, rows: Vec<StoredRow> },
     Heartbeat { agent_id: String, ts_ms: u64, rss_kb: Option<u64> },
     Alerts { alerts: Vec<AlertIn> },
+    /// Record of one completed server-side malware scan (M3).
+    MalwareScan(MalwareScanIn),
+}
+
+/// One finished malware scan on its way to the writer.
+#[derive(Debug, Clone)]
+pub struct MalwareScanIn {
+    pub agent_id: String,
+    pub scan_id: String,
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    /// "clean" | "hit" | "error"
+    pub verdict: String,
+    /// JSON array of [`crate::scanner::ScanHit`].
+    pub hits: String,
+    pub ts_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +213,7 @@ pub fn spawn_writer(conn: Arc<Mutex<Connection>>, mut rx: mpsc::Receiver<DbWrite
                                 DbWrite::Events { rows, .. } => rows.len(),
                                 DbWrite::Heartbeat { .. } => 1,
                                 DbWrite::Alerts { alerts } => alerts.len(),
+                                DbWrite::MalwareScan(_) => 1,
                             };
                             buf.push(m);
                             if rows_pending >= BATCH_ROWS {
@@ -277,6 +308,24 @@ fn flush(conn: &Arc<Mutex<Connection>>, buf: &mut Vec<DbWrite>, rows_pending: &m
                         Ok(_) => {}
                         Err(e) => warn!("alert upsert failed: {e}"),
                     }
+                }
+            }
+            DbWrite::MalwareScan(s) => {
+                if let Err(e) = tx.execute(
+                    "INSERT INTO malware_scans(agent_id, scan_id, path, size, sha256, verdict, hits, ts_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![
+                        s.agent_id,
+                        s.scan_id,
+                        s.path,
+                        s.size as i64,
+                        s.sha256,
+                        s.verdict,
+                        s.hits,
+                        s.ts_ms,
+                    ],
+                ) {
+                    warn!("insert malware scan failed: {e}");
                 }
             }
         }
@@ -419,6 +468,44 @@ pub fn list_alerts(conn: &Connection, limit: i64) -> Result<Vec<AlertRow>> {
                 count: r.get(8)?,
                 first_seen_ms: r.get(9)?,
                 last_seen_ms: r.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MalwareScanRow {
+    pub id: i64,
+    pub agent_id: String,
+    pub scan_id: String,
+    pub path: String,
+    pub size: i64,
+    pub sha256: String,
+    pub verdict: String,
+    pub hits: serde_json::Value,
+    pub ts_ms: i64,
+}
+
+/// Recent malware scans (newest first), for the API / UI.
+pub fn list_malware_scans(conn: &Connection, limit: i64) -> Result<Vec<MalwareScanRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, agent_id, scan_id, path, size, sha256, verdict, hits, ts_ms
+         FROM malware_scans ORDER BY ts_ms DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            let hits: String = r.get(7)?;
+            Ok(MalwareScanRow {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                scan_id: r.get(2)?,
+                path: r.get(3)?,
+                size: r.get(4)?,
+                sha256: r.get(5)?,
+                verdict: r.get(6)?,
+                hits: serde_json::from_str(&hits).unwrap_or(serde_json::Value::Array(vec![])),
+                ts_ms: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

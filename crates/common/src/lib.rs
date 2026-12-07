@@ -29,6 +29,23 @@ pub enum AgentMsg {
     Event(Event),
     /// Many events in one frame (used for backlog flush / bulk inventory).
     Batch { events: Vec<Event> },
+    /// Begin streaming a file to the server for malware scanning (M3).
+    /// The agent announces the file, then sends base64 chunks, then Complete.
+    ScanRequest {
+        scan_id: String,
+        path: String,
+        /// Declared size in bytes (server verifies the reassembled length).
+        size: u64,
+    },
+    /// One base64(std) chunk of the announced file, in order.
+    ScanChunk {
+        scan_id: String,
+        seq: u32,
+        data: String,
+    },
+    /// All chunks sent; the server reassembles, hashes, scans, and replies
+    /// with a `ScanVerdict`.
+    ScanComplete { scan_id: String },
 }
 
 /// A telemetry event. `kind` selects the decoder/handler on the server.
@@ -54,6 +71,13 @@ pub enum ServerMsg {
     Config { config: Value },
     /// Request an action (e.g. on-demand scan). Reserved for later milestones.
     Command { name: String, args: Value },
+    /// Result of a server-side malware scan for an uploaded file (M3).
+    /// `verdict` is "clean" | "hit" | "error"; `detail` is human-readable.
+    ScanVerdict {
+        scan_id: String,
+        verdict: String,
+        detail: String,
+    },
 }
 
 /// Enrollment request: agent proves it holds a valid one-time enrollment key.
@@ -76,6 +100,14 @@ pub struct EnrollResponse {
     /// request's Host).
     pub agent_addr: Option<String>,
     pub error: Option<String>,
+}
+
+/// Current wall-clock time in milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -110,6 +142,45 @@ mod tests {
         let back: AgentMsg = serde_json::from_str(&s).unwrap();
         match back {
             AgentMsg::Event(ev) => assert_eq!(ev.kind, "log"),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn scan_messages_roundtrip() {
+        let req = AgentMsg::ScanRequest {
+            scan_id: "s1".into(),
+            path: "/tmp/x".into(),
+            size: 42,
+        };
+        let s = serde_json::to_string(&req).unwrap();
+        assert!(s.contains("\"type\":\"scan_request\""));
+        match serde_json::from_str::<AgentMsg>(&s).unwrap() {
+            AgentMsg::ScanRequest { scan_id, size, .. } => {
+                assert_eq!(scan_id, "s1");
+                assert_eq!(size, 42);
+            }
+            _ => panic!("wrong variant"),
+        }
+        let chunk = AgentMsg::ScanChunk {
+            scan_id: "s1".into(),
+            seq: 0,
+            data: "aGk=".into(),
+        };
+        let s = serde_json::to_string(&chunk).unwrap();
+        assert!(s.contains("\"type\":\"scan_chunk\""));
+        let done = AgentMsg::ScanComplete { scan_id: "s1".into() };
+        let s = serde_json::to_string(&done).unwrap();
+        assert!(s.contains("\"type\":\"scan_complete\""));
+        let verdict = ServerMsg::ScanVerdict {
+            scan_id: "s1".into(),
+            verdict: "hit".into(),
+            detail: "EICAR".into(),
+        };
+        let s = serde_json::to_string(&verdict).unwrap();
+        assert!(s.contains("\"type\":\"scan_verdict\""));
+        match serde_json::from_str::<ServerMsg>(&s).unwrap() {
+            ServerMsg::ScanVerdict { verdict, .. } => assert_eq!(verdict, "hit"),
             _ => panic!("wrong variant"),
         }
     }
