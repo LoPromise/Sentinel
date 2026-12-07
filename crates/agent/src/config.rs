@@ -29,6 +29,18 @@ pub struct AgentConfig {
     /// Full FIM rescan interval in seconds (0 = off). When on, blake3 hashes
     /// are diffed against a local snapshot to report added/changed/removed.
     pub fim_scan_secs: u64,
+    /// rootcheck-lite (M3): interval between local heuristics passes
+    /// (hidden procs, suspicious listeners, SUID drift, world-writable
+    /// cron/systemd). First pass runs one interval after start; 0 = off.
+    pub rootcheck_interval_secs: u64,
+    /// Directories scanned for SUID/SGID drift (empty = built-in defaults:
+    /// /usr /bin /sbin /etc /opt).
+    #[serde(default)]
+    pub rootcheck_suid_dirs: Vec<String>,
+    /// cron/systemd paths checked for world-writable bits (empty = built-in
+    /// defaults: /etc/cron.*, /etc/crontab, systemd unit dirs).
+    #[serde(default)]
+    pub rootcheck_writable_paths: Vec<String>,
     /// Re-send the inventory every N seconds (0 = only once at start).
     pub inventory_interval_secs: u64,
     /// Include installed packages in the inventory.
@@ -53,6 +65,9 @@ impl Default for AgentConfig {
             log_poll_ms: 1000,
             fim_dirs: Vec::new(),
             fim_scan_secs: 0,
+            rootcheck_interval_secs: 3600,
+            rootcheck_suid_dirs: Vec::new(),
+            rootcheck_writable_paths: Vec::new(),
             inventory_interval_secs: 3600,
             collect_packages: true,
             collect_ports: true,

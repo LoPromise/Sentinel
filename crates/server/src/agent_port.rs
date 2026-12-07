@@ -205,7 +205,7 @@ impl AgentPort {
         // --- detection pass on log events (M1: decoders + rules) ---
         let mut alerts: Vec<AlertIn> = Vec::new();
         for ev in &events {
-            if ev.kind != "log" {
+            if ev.kind != "log" && ev.kind != "rootcheck" {
                 continue;
             }
             let line = ev

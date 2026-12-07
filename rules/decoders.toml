@@ -32,3 +32,9 @@ regex = '^(?P<ts>\w{3}\s+\d{1,2}\s[\d:]{8})\s+(?P<host>\S+)\s+(?P<program>[\w./-
 [[decoder]]
 name = "kernel"
 regex = '^\[\s*(?P<ts>[\d.]+)\]\s+(?P<msg>.*)$'
+
+# Rootcheck-lite findings (M3): the agent emits "rootcheck <check>: <msg>"
+# lines (payload.line of kind "rootcheck" events).
+[[decoder]]
+name = "rootcheck"
+regex = '^rootcheck\s+(?P<check>\w+):\s*(?P<msg>.*)$'

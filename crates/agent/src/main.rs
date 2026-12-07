@@ -6,6 +6,7 @@ mod collect;
 mod config;
 mod enroll;
 mod fim;
+mod rootcheck;
 mod runtime;
 mod scanner;
 mod tls;

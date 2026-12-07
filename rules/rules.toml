@@ -93,3 +93,83 @@ dedup_secs = 60
 field = "msg"
 kind = "regex"
 value = "(?i)out of memory|oom-killer|killed process"
+
+# --- M3: rootcheck-lite (agent-local heuristics, decoder "rootcheck") ---
+
+[[rule]]
+id = 7001
+level = 12
+group = "rootcheck"
+description = "Hidden listening process (socket without owning /proc entry)"
+decoder = "rootcheck"
+mitre = ["T1014", "T1564"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "hidden_proc"
+
+[[rule]]
+id = 7002
+level = 10
+group = "rootcheck"
+description = "Listening socket owned by deleted binary or /tmp-style exe"
+decoder = "rootcheck"
+mitre = ["T1036"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "suspicious_port"
+
+[[rule]]
+id = 7003
+level = 10
+group = "rootcheck"
+description = "New SUID/SGID binary (baseline drift)"
+decoder = "rootcheck"
+mitre = ["T1548.001"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "suid_added"
+
+[[rule]]
+id = 7004
+level = 12
+group = "rootcheck"
+description = "SUID/SGID binary modified (content hash changed)"
+decoder = "rootcheck"
+mitre = ["T1548.001"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "suid_modified"
+
+[[rule]]
+id = 7005
+level = 3
+group = "rootcheck"
+description = "SUID/SGID binary disappeared (informational)"
+decoder = "rootcheck"
+mitre = ["T1548.001"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "suid_removed"
+
+[[rule]]
+id = 7006
+level = 7
+group = "rootcheck"
+description = "World-writable cron/systemd path (privilege escalation vector)"
+decoder = "rootcheck"
+mitre = ["T1053.003", "T1543.002"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "world_writable"

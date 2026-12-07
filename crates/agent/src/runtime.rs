@@ -180,6 +180,14 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
         });
     }
 
+    // rootcheck-lite (M3): periodic local heuristics (hidden procs, SUID
+    // drift, world-writable cron/systemd, suspicious listeners).
+    if cfg.rootcheck_interval_secs > 0 {
+        let rtx = event_tx.clone();
+        let rcfg = cfg.clone();
+        set.spawn(async move { crate::rootcheck::run_loop(rcfg, rtx).await });
+    }
+
     // Log tailers.
     let fim_tx = event_tx.clone();
     collect::spawn_log_tailers(

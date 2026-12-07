@@ -65,6 +65,7 @@ pub struct DecodedLine {
 }
 
 /// An alert candidate produced by the pipeline (before db dedup).
+#[derive(Debug)]
 pub struct AlertCandidate {
     pub rule_id: u32,
     pub level: u8,
@@ -443,6 +444,60 @@ value = "(?i)failed password"
         assert_eq!(a[0].dedup_key, b[0].dedup_key);
     }
 
+    #[test]
+    fn rootcheck_decoder_and_exact_rule_fire() {
+        let dir = unique_tmp("sentinel-rulestest-rc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("rules.toml"),
+            r#"
+[[decoder]]
+name = "rootcheck"
+regex = '^rootcheck\s+(?P<check>\w+):\s*(?P<msg>.*)$'
+
+[[rule]]
+id = 7003
+level = 10
+group = "rootcheck"
+description = "New SUID/SGID binary"
+decoder = "rootcheck"
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "suid_added"
+"#,
+        )
+        .unwrap();
+        let (rs, report) = load(&dir).unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+        let hits = rs.evaluate(
+            "agent-1",
+            "rootcheck suid_added: /usr/bin/sneaky (mode 4755, 1234 bytes)",
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].rule_id, 7003);
+        // a different check must not fire this rule
+        let other = rs.evaluate("agent-1", "rootcheck suid_removed: /usr/bin/old");
+        assert!(other.is_empty());
+        // unrelated lines decode to the fallback decoder, no alerts
+        assert!(rs.evaluate("agent-1", "sshd[1]: Accepted publickey").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_rules_files_load_and_contain_rootcheck_rules() {
+        let rules_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        let (rs, report) = load(&rules_dir).unwrap();
+        assert!(report.ok(), "{:?}", report.errors);
+        let ids: Vec<u32> = rs.rules.iter().map(|r| r.id).collect();
+        for id in [7001u32, 7002, 7003, 7004, 7005, 7006] {
+            assert!(ids.contains(&id), "rule {id} missing from shipped rules.toml");
+        }
+        // the shipped rootcheck rules must actually fire on agent-shaped lines
+        let hits = rs.evaluate("agent-1", "rootcheck hidden_proc: LISTEN socket on port 31337 (inode 123) has no owning process");
+        assert!(hits.iter().any(|h| h.rule_id == 7001), "{hits:?}");
+    }
     #[test]
     fn invalid_rule_rejected() {
         let dir = unique_tmp("sentinel-rulestest-bad");
