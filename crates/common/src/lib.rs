@@ -88,6 +88,66 @@ pub struct EnrollRequest {
     pub agent_id: Option<String>,
 }
 
+// ---------------------------------------------------------------------------
+// SCA (M4): security configuration assessment. Policies are authored as YAML
+// on the server, parsed there, and pushed to agents as JSON via
+// ServerMsg::Command { name: "sca", args: <ScaPolicy as JSON> }. The agent
+// executes each check and reports back an Event with kind "sca" carrying an
+// ScaReport.
+// ---------------------------------------------------------------------------
+
+/// One SCA policy (a named set of hardening checks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScaPolicy {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Re-run interval in seconds; 0 = run once per push.
+    #[serde(default)]
+    pub interval_secs: u64,
+    pub checks: Vec<ScaCheck>,
+}
+
+/// One check inside a policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScaCheck {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Command executed via `sh -c`. Policies are trusted server content
+    /// distributed over mTLS (same trust model as Wazuh SCA policies).
+    pub command: String,
+    /// Regex the combined stdout+stderr must match for the check to pass.
+    /// Empty means: pass when the exit code is 0.
+    #[serde(default)]
+    pub expected: String,
+    /// Compliance references (e.g. CIS benchmark ids).
+    #[serde(default)]
+    pub compliance: Vec<String>,
+}
+
+/// Per-check result, reported by the agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScaResult {
+    pub check_id: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    /// Truncated command output excerpt (the server stores this verbatim).
+    pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Agent -> server SCA report (Event.payload of kind "sca").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScaReport {
+    pub policy_id: String,
+    pub ts_ms: u64,
+    pub results: Vec<ScaResult>,
+}
+
 /// Enrollment response: issued identity material (client cert + key) for mTLS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollResponse {

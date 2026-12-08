@@ -14,6 +14,7 @@ mod debsecan;
 mod dpkgver;
 mod nvd;
 mod rules;
+mod sca;
 mod scanner;
 mod tls_listener;
 
@@ -37,6 +38,9 @@ use config::ServerConfig;
 /// on first run so operators can edit them.
 const DEFAULT_DECODERS: &str = include_str!("../../../rules/decoders.toml");
 const DEFAULT_RULES: &str = include_str!("../../../rules/rules.toml");
+/// Default SCA policy shipped with the binary (CIS-lite subset), installed
+/// into <data_dir>/policies/ on first run so operators can edit it.
+const DEFAULT_SCA: &str = include_str!("../../../policies/cis-lite.yaml");
 
 /// Default YARA rule shipped with the binary: the EICAR test file detector.
 /// Installed into <data_dir>/malware/ on first run so the FIM->scan path is
@@ -237,6 +241,17 @@ async fn run(
         scanner.ioc_hash_count()
     );
 
+    // --- M4: SCA policies (YAML, installed defaults on first run). Bad
+    // policy files are warned about and skipped by sca::load_policies. ---
+    let policies_dir = cfg.data_dir.join("policies");
+    install_default_policies(&policies_dir)?;
+    let policies = Arc::new(sca::load_policies(&policies_dir));
+    info!(
+        "sca policies loaded: {} ({} checks)",
+        policies.len(),
+        policies.iter().map(|p| p.checks.len()).sum::<usize>()
+    );
+
     // --- live broadcast (dashboard websocket) ---
     let (ws_tx, _) = broadcast::channel::<String>(1024);
 
@@ -305,6 +320,7 @@ async fn run(
         rules: Arc::clone(&rules),
         scanner: Arc::clone(&scanner),
         anomaly: Arc::clone(&anomaly_engine),
+        sca_policies: Arc::clone(&policies),
         ws_tx: ws_tx.clone(),
     };
     tokio::spawn(port.run(agent_listener));
@@ -414,6 +430,18 @@ fn install_default_malware(malware_dir: &std::path::Path) -> Result<()> {
     if !iocs.exists() {
         std::fs::write(&iocs, DEFAULT_IOCS_TOML)
             .with_context(|| format!("writing {}", iocs.display()))?;
+    }
+    Ok(())
+}
+
+/// Copy the shipped default SCA policy into the policies dir if it is not
+/// there yet (first run). Existing files are never touched.
+fn install_default_policies(policies_dir: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(policies_dir)?;
+    let pol = policies_dir.join("cis-lite.yaml");
+    if !pol.exists() {
+        std::fs::write(&pol, DEFAULT_SCA)
+            .with_context(|| format!("writing {}", pol.display()))?;
     }
     Ok(())
 }

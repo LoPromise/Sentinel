@@ -109,6 +109,18 @@ CREATE TABLE IF NOT EXISTS anomaly_state (
     updated_ms INTEGER NOT NULL,
     PRIMARY KEY (agent_id, stream, key)
 );
+CREATE TABLE IF NOT EXISTS sca_results (
+    agent_id  TEXT NOT NULL,
+    policy_id TEXT NOT NULL,
+    check_id  TEXT NOT NULL,
+    passed    INTEGER NOT NULL,
+    exit_code INTEGER NOT NULL DEFAULT 0,
+    output    TEXT NOT NULL DEFAULT '',
+    error     TEXT,
+    ts_ms     INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, policy_id, check_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sca_agent ON sca_results(agent_id, policy_id);
 ";
 
 /// One queued event row (payload already serialized to JSON text).
@@ -145,6 +157,21 @@ pub enum DbWrite {
     /// Persisted anomaly-detection state (M4): rate-stream baselines,
     /// per-agent documents, package snapshots. Upserted by (agent,stream,key).
     AnomalyPersist { rows: Vec<AnomalyRow> },
+    /// SCA check results (M4): latest result per (agent, policy, check).
+    ScaUpsert { rows: Vec<ScaResultRow> },
+}
+
+/// One SCA check result on its way to the writer (M4).
+#[derive(Debug, Clone)]
+pub struct ScaResultRow {
+    pub agent_id: String,
+    pub policy_id: String,
+    pub check_id: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub output: String,
+    pub error: Option<String>,
+    pub ts_ms: i64,
 }
 
 /// One row of the `anomaly_state` table (M4).
@@ -239,6 +266,7 @@ pub fn spawn_writer(conn: Arc<Mutex<Connection>>, mut rx: mpsc::Receiver<DbWrite
                                 DbWrite::Alerts { alerts } => alerts.len(),
                                 DbWrite::MalwareScan(_) => 1,
                                 DbWrite::AnomalyPersist { rows } => rows.len(),
+                                DbWrite::ScaUpsert { rows } => rows.len(),
                             };
                             buf.push(m);
                             if rows_pending >= BATCH_ROWS {
@@ -363,6 +391,31 @@ fn flush(conn: &Arc<Mutex<Connection>>, buf: &mut Vec<DbWrite>, rows_pending: &m
                         params![r.agent_id, r.stream, r.key, r.data, r.updated_ms],
                     ) {
                         warn!("anomaly_state upsert failed: {e}");
+                    }
+                }
+            }
+            DbWrite::ScaUpsert { rows } => {
+                for r in rows {
+                    if let Err(e) = tx.execute(
+                        "INSERT INTO sca_results(agent_id, policy_id, check_id, passed,
+                                                 exit_code, output, error, ts_ms)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                         ON CONFLICT(agent_id, policy_id, check_id)
+                         DO UPDATE SET passed=excluded.passed, exit_code=excluded.exit_code,
+                                       output=excluded.output, error=excluded.error,
+                                       ts_ms=excluded.ts_ms",
+                        params![
+                            r.agent_id,
+                            r.policy_id,
+                            r.check_id,
+                            r.passed as i64,
+                            r.exit_code,
+                            r.output,
+                            r.error,
+                            r.ts_ms,
+                        ],
+                    ) {
+                        warn!("sca_results upsert failed: {e}");
                     }
                 }
             }
@@ -693,6 +746,70 @@ pub fn load_anomaly_rows(conn: &Connection) -> Result<Vec<AnomalyRow>> {
                 key: r.get(2)?,
                 data: r.get(3)?,
                 updated_ms: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScaSummary {
+    pub agent_id: String,
+    pub policy_id: String,
+    pub checks: i64,
+    pub passed: i64,
+    pub last_ts_ms: i64,
+}
+
+/// Per (agent, policy) rollup of the latest SCA results (M4).
+pub fn sca_summary(conn: &Connection) -> Result<Vec<ScaSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT agent_id, policy_id, COUNT(*), COALESCE(SUM(passed), 0), MAX(ts_ms)
+         FROM sca_results GROUP BY agent_id, policy_id
+         ORDER BY agent_id, policy_id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ScaSummary {
+                agent_id: r.get(0)?,
+                policy_id: r.get(1)?,
+                checks: r.get(2)?,
+                passed: r.get(3)?,
+                last_ts_ms: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScaDetailRow {
+    pub policy_id: String,
+    pub check_id: String,
+    pub passed: bool,
+    pub exit_code: i64,
+    pub output: String,
+    pub error: Option<String>,
+    pub ts_ms: i64,
+}
+
+/// Latest per-check SCA results for one agent (M4).
+pub fn sca_details(conn: &Connection, agent_id: &str) -> Result<Vec<ScaDetailRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT policy_id, check_id, passed, exit_code, output, error, ts_ms
+         FROM sca_results WHERE agent_id = ?1
+         ORDER BY policy_id, check_id",
+    )?;
+    let rows = stmt
+        .query_map(params![agent_id], |r| {
+            Ok(ScaDetailRow {
+                policy_id: r.get(0)?,
+                check_id: r.get(1)?,
+                passed: r.get::<_, i64>(2)? != 0,
+                exit_code: r.get(3)?,
+                output: r.get(4)?,
+                error: r.get(5)?,
+                ts_ms: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

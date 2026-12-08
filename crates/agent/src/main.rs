@@ -8,6 +8,7 @@ mod enroll;
 mod fim;
 mod rootcheck;
 mod runtime;
+mod sca;
 mod scanner;
 mod tls;
 

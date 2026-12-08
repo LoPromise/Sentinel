@@ -6,6 +6,8 @@
 //!   GET  /api/v1/agents/{id}/events  — recent events (limit query param)
 //!   GET  /api/v1/agents/{id}/inventory — latest inventory snapshot
 //!   GET  /api/v1/alerts              — recent alerts (limit, agent filters)
+//!   GET  /api/v1/sca                 — fleet SCA scores (per agent+policy)
+//!   GET  /api/v1/sca/{id}            — one agent's latest SCA check results
 //!   GET  /api/v1/search              — FTS search over event payloads
 //!   GET  /api/v1/rules               — loaded decoders + rules
 //!   GET  /api/v1/ws                  — live alert/agent stream (WebSocket)
@@ -58,6 +60,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/agents/{id}/cves", get(agent_cves))
         .route("/api/v1/cves/fleet", get(cves_fleet))
         .route("/api/v1/alerts", get(alerts))
+        .route("/api/v1/sca", get(sca_fleet))
+        .route("/api/v1/sca/{id}", get(sca_agent))
         .route("/api/v1/malware/scans", get(malware_scans))
         .route("/api/v1/search", get(search))
         .route("/api/v1/rules", get(get_rules))
@@ -432,6 +436,43 @@ async fn alerts(
         }
         Err(e) => {
             warn!("list_alerts: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    }
+}
+
+/// Fleet-wide SCA scores (M4): one row per (agent, policy) with pass/total.
+async fn sca_fleet(State(st): State<ApiState>) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    match db::sca_summary(&conn) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            warn!("sca_summary: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    }
+}
+
+/// One agent's latest SCA results per check (M4).
+async fn sca_agent(
+    State(st): State<ApiState>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    match db::sca_details(&conn, &id) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            warn!("sca_details: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
         }
     }

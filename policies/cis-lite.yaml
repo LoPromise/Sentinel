@@ -1,0 +1,56 @@
+# SENTINEL starter SCA policy — CIS-Lite subset, hand-written.
+#
+# Format (parsed by the server with serde_yaml, pushed to agents as JSON via
+# ServerMsg::Command { name: "sca", args }):
+#   id / name / description / interval_secs (0 = run once per push)
+#   checks[]: id, title, description, command, expected, compliance[]
+#
+# `command` runs via `sh -c` with a 30 s timeout; `expected` is a regex
+# matched against combined stdout+stderr (empty => pass on exit code 0).
+# A failing check is a valid assessment result, not an error.
+id: cis-lite
+name: CIS Lite Linux hardening (starter)
+description: >-
+  Hand-written minimal Linux hardening baseline (CIS benchmark subset).
+  Every check is read-only. Review and tune per host before trusting the
+  scores.
+interval_secs: 86400
+checks:
+  - id: "1.1.1"
+    title: /tmp mounted with nodev, nosuid, noexec
+    description: The /tmp filesystem should carry nodev, nosuid and noexec mount options (CIS 1.1.1).
+    command: mount | grep ' /tmp '
+    expected: nodev
+    compliance: [CIS-1.1.1]
+  - id: "1.5.3"
+    title: setuid core dumps restricted
+    description: fs.suid_dumpable must be 0 so setuid processes never dump core (CIS 1.5.3).
+    command: sysctl -n fs.suid_dumpable 2>/dev/null
+    expected: '^0$'
+    compliance: [CIS-1.5.3]
+  - id: "3.1.1"
+    title: IP forwarding disabled
+    description: net.ipv4.ip_forward must be 0 unless this host is a router (CIS 3.1.1).
+    command: sysctl -n net.ipv4.ip_forward 2>/dev/null
+    expected: '^0$'
+    compliance: [CIS-3.1.1]
+  - id: "3.1.2"
+    title: ICMP redirects disabled
+    description: net.ipv4.conf.all.accept_redirects must be 0 (CIS 3.1.2).
+    command: sysctl -n net.ipv4.conf.all.accept_redirects 2>/dev/null
+    expected: '^0$'
+    compliance: [CIS-3.1.2]
+  - id: "4.2.1.3"
+    title: syslog files not group/world writable
+    description: No file in /var/log may be group- or world-writable (CIS 4.2.1.3).
+    command: find /var/log -maxdepth 1 -type f -perm /022 2>/dev/null | wc -l
+    expected: '^0$'
+    compliance: [CIS-4.2.1.3]
+  - id: "5.1.8"
+    title: SSH root login disabled
+    description: PermitRootLogin must be no or prohibit-password (CIS 5.1.8).
+    command: >-
+      sshd -T 2>/dev/null | grep -i '^permitrootlogin' ||
+      grep -rhE '^[[:space:]]*PermitRootLogin' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/ 2>/dev/null
+    expected: '(?i)permitrootlogin[[:space:]]+(no|prohibit-password)'
+    compliance: [CIS-5.1.8]

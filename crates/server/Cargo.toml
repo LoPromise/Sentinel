@@ -33,3 +33,4 @@ ureq = "3.1"
 uuid = { version = "1.29.3", features = ["v4"] }
 x509-parser = "0.18.1"
 yara-x = "1.25.0"
+serde_yaml = "0.9.34"

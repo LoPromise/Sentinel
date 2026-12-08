@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ServerMsg};
+use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ScaPolicy, ServerMsg};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -188,6 +188,50 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
         set.spawn(async move { crate::rootcheck::run_loop(rcfg, rtx).await });
     }
 
+    // SCA (M4): policies pushed by the server run here. Each policy runs
+    // immediately on push; interval_secs > 0 re-runs it on that cadence.
+    // A re-push of the same policy id replaces (aborts) the previous runner.
+    let (sca_tx, mut sca_rx) = mpsc::channel::<ScaPolicy>(8);
+    {
+        let tx = event_tx.clone();
+        let agent_id = cfg.agent_id.clone();
+        set.spawn(async move {
+            let mut running: std::collections::HashMap<String, tokio::task::JoinHandle<()>> =
+                std::collections::HashMap::new();
+            while let Some(policy) = sca_rx.recv().await {
+                let id = policy.id.clone();
+                if let Some(old) = running.remove(&id) {
+                    old.abort(); // policy replaced
+                }
+                let interval = policy.interval_secs;
+                let tx = tx.clone();
+                let aid = agent_id.clone();
+                let handle = tokio::spawn(async move {
+                    loop {
+                        let report = crate::sca::run_policy(&aid, &policy).await;
+                        let ev = Event {
+                            agent_id: aid.clone(),
+                            kind: "sca".to_string(),
+                            ts_ms: now_ms(),
+                            payload: serde_json::to_value(&report).unwrap_or_default(),
+                        };
+                        if tx.send(ev).await.is_err() {
+                            break; // session gone
+                        }
+                        if interval == 0 {
+                            break; // run-once policy
+                        }
+                        tokio::time::sleep(Duration::from_secs(interval)).await;
+                    }
+                });
+                running.insert(id, handle);
+            }
+            for (_, h) in running {
+                h.abort();
+            }
+        });
+    }
+
     // Log tailers.
     let fim_tx = event_tx.clone();
     collect::spawn_log_tailers(
@@ -261,8 +305,23 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
         }
         match serde_json::from_str::<ServerMsg>(buf.trim()) {
             Ok(ServerMsg::Config { .. }) => info!("config push received (apply logic lands in M1)"),
+            Ok(ServerMsg::Command { name, args }) if name == "sca" => {
+                match serde_json::from_value::<ScaPolicy>(args) {
+                    Ok(policy) => {
+                        info!(
+                            policy = %policy.id,
+                            checks = policy.checks.len(),
+                            "sca policy received"
+                        );
+                        if sca_tx.send(policy).await.is_err() {
+                            warn!("sca runner gone");
+                        }
+                    }
+                    Err(e) => warn!("bad sca policy payload: {e}"),
+                }
+            }
             Ok(ServerMsg::Command { name, .. }) => {
-                info!("command '{name}' received (execution lands in M5)")
+                info!("command '{name}' received (unknown; ignoring)")
             }
             Ok(ServerMsg::Error { message }) => warn!("server error: {message}"),
             Ok(ServerMsg::HelloAck { .. }) => {}

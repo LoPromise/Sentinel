@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::Connection;
-use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ServerMsg};
+use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ScaPolicy, ScaReport, ServerMsg};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -35,6 +35,8 @@ pub struct AgentPort {
     pub scanner: Arc<scanner::YaraScanner>,
     /// M4 anomaly engine (EWMA/z-score + burst/novelty detectors).
     pub anomaly: Arc<Mutex<anomaly::AnomalyEngine>>,
+    /// M4 SCA policies pushed to every agent right after the handshake.
+    pub sca_policies: Arc<Vec<ScaPolicy>>,
     /// Live alert/agent broadcasts for the dashboard WebSocket.
     pub ws_tx: tokio::sync::broadcast::Sender<String>,
 }
@@ -126,6 +128,18 @@ impl AgentPort {
         info!(agent = %agent_id, %cn, "agent connected");
         self.broadcast_agent(&agent_id, "connected");
 
+        // M4: push every SCA policy to the agent (runs on connect; the agent
+        // re-runs per interval_secs). Policy content is trusted server-side.
+        for pol in &*self.sca_policies {
+            let args = serde_json::to_value(pol).unwrap_or(Value::Null);
+            if let Err(e) = send_msg(&mut writer, &ServerMsg::Command {
+                name: "sca".into(),
+                args,
+            }).await {
+                warn!(agent = %agent_id, policy = %pol.id, "sca policy push failed: {e}");
+            }
+        }
+
         // In-flight malware uploads for this connection (M3).
         let mut uploads: HashMap<String, Upload> = HashMap::new();
 
@@ -204,8 +218,44 @@ impl AgentPort {
         let _ = self.ws_tx.send(msg.to_string());
     }
 
+    /// Store one SCA report: latest result per (agent, policy, check).
+    fn ingest_sca(&self, agent_id: &str, ev: &Event) {
+        let Ok(report) = serde_json::from_value::<ScaReport>(ev.payload.clone()) else {
+            warn!(agent = %agent_id, "malformed sca report dropped");
+            return;
+        };
+        let sentinel_common::ScaReport { policy_id, ts_ms, results } = report;
+        if results.is_empty() {
+            return;
+        }
+        let rows: Vec<db::ScaResultRow> = results
+            .into_iter()
+            .map(|r| db::ScaResultRow {
+                agent_id: agent_id.to_string(),
+                policy_id: policy_id.clone(),
+                check_id: r.check_id,
+                passed: r.passed,
+                exit_code: r.exit_code,
+                output: r.output,
+                error: r.error,
+                ts_ms: ts_ms as i64,
+            })
+            .collect();
+        info!(agent = %agent_id, policy = %policy_id, checks = rows.len(), "sca report stored");
+        if let Err(e) = self.db_tx.try_send(DbWrite::ScaUpsert { rows }) {
+            warn!("sca channel saturated or closed: {e}");
+        }
+    }
+
     fn push_events(&self, agent_id: String, events: Vec<Event>) {
         let now_ms = sentinel_common::now_ms().max(0) as u64;
+
+        // --- M4 SCA ingestion: store the latest result per check ---
+        for ev in &events {
+            if ev.kind == "sca" {
+                self.ingest_sca(&agent_id, ev);
+            }
+        }
 
         // --- M4 anomaly pass: the engine ingests every event kind ---
         let mut findings: Vec<anomaly::Finding> = Vec::new();
