@@ -4,7 +4,8 @@
 # named decoder. decoder = "*" means "any decoded line".
 #
 # Fields:
-#   id          unique numeric rule id (5xxx = auth, 6xxx = kernel/system)
+#   id          unique numeric rule id (5xxx = auth, 6xxx = kernel/system,
+#               7xxx = rootcheck, 8xxx = anomaly + inventory drift)
 #   level       0-16 alert severity
 #   group       logical grouping (used for dedup/stats)
 #   description shown in the alert
@@ -173,3 +174,180 @@ dedup_secs = 600
 field = "check"
 kind = "exact"
 value = "world_writable"
+
+# ---------------------------------------------------------------------------
+# M4 anomaly detection: the server-side anomaly engine (EWMA/z-score rates,
+# auth bursts, FIM bursts, inventory novelty/drift) emits synthetic
+# "anomaly <check>: <msg>" lines; these rules give them severity + MITRE.
+# ---------------------------------------------------------------------------
+
+[[rule]]
+id = 8001
+level = 8
+group = "anomaly"
+description = "Event-rate spike vs learned baseline (EWMA z-score)"
+decoder = "anomaly"
+mitre = ["T1499"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "rate_anomaly"
+
+[[rule]]
+id = 8002
+level = 10
+group = "anomaly"
+description = "Failed-login burst beyond threshold"
+decoder = "anomaly"
+mitre = ["T1110"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "auth_burst"
+
+[[rule]]
+id = 8003
+level = 5
+group = "anomaly"
+description = "New username observed authenticating"
+decoder = "anomaly"
+mitre = ["T1078"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "new_login_user"
+
+[[rule]]
+id = 8004
+level = 5
+group = "anomaly"
+description = "Login outside the user's usual hours"
+decoder = "anomaly"
+mitre = ["T1078"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "unusual_login_hour"
+
+[[rule]]
+id = 8005
+level = 8
+group = "anomaly"
+description = "File-change burst within window (possible ransomware staging)"
+decoder = "anomaly"
+mitre = ["T1486"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "fim_burst"
+
+[[rule]]
+id = 8006
+level = 12
+group = "anomaly"
+description = "Mass file renames (ransomware pattern)"
+decoder = "anomaly"
+mitre = ["T1486"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "mass_rename"
+
+# --- Inventory drift (packages / kernel / ports / process novelty) ---
+
+[[rule]]
+id = 8101
+level = 7
+group = "inventory_drift"
+description = "Kernel version changed"
+decoder = "anomaly"
+mitre = []
+dedup_secs = 3600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "kernel_changed"
+
+[[rule]]
+id = 8102
+level = 7
+group = "inventory_drift"
+description = "New listening socket appeared"
+decoder = "anomaly"
+mitre = ["T1571"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "new_listening_port"
+
+[[rule]]
+id = 8103
+level = 3
+group = "inventory_drift"
+description = "Unseen process binary (novelty)"
+decoder = "anomaly"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "process_novelty"
+
+[[rule]]
+id = 8104
+level = 10
+group = "inventory_drift"
+description = "Process from suspicious path (/tmp, /dev/shm, /var/tmp, /home)"
+decoder = "anomaly"
+mitre = ["T1036"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "proc_suspicious_path"
+
+[[rule]]
+id = 8105
+level = 5
+group = "inventory_drift"
+description = "Package installed (inventory drift)"
+decoder = "anomaly"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "pkg_added"
+
+[[rule]]
+id = 8106
+level = 5
+group = "inventory_drift"
+description = "Package removed (inventory drift)"
+decoder = "anomaly"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "pkg_removed"
+
+[[rule]]
+id = 8107
+level = 3
+group = "inventory_drift"
+description = "Package version changed (inventory drift)"
+decoder = "anomaly"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "check"
+kind = "exact"
+value = "pkg_changed"

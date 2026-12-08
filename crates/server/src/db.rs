@@ -101,6 +101,14 @@ CREATE TABLE IF NOT EXISTS malware_scans (
 );
 CREATE INDEX IF NOT EXISTS idx_malware_ts ON malware_scans(ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_malware_verdict ON malware_scans(verdict);
+CREATE TABLE IF NOT EXISTS anomaly_state (
+    agent_id   TEXT NOT NULL,
+    stream     TEXT NOT NULL,
+    key        TEXT NOT NULL DEFAULT '',
+    data       TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, stream, key)
+);
 ";
 
 /// One queued event row (payload already serialized to JSON text).
@@ -134,6 +142,22 @@ pub enum DbWrite {
     Alerts { alerts: Vec<AlertIn> },
     /// Record of one completed server-side malware scan (M3).
     MalwareScan(MalwareScanIn),
+    /// Persisted anomaly-detection state (M4): rate-stream baselines,
+    /// per-agent documents, package snapshots. Upserted by (agent,stream,key).
+    AnomalyPersist { rows: Vec<AnomalyRow> },
+}
+
+/// One row of the `anomaly_state` table (M4).
+#[derive(Debug, Clone)]
+pub struct AnomalyRow {
+    pub agent_id: String,
+    /// "rate" | "doc" | "inventory"
+    pub stream: String,
+    /// Stream key (rate: source path/kind; doc: ""; inventory: "packages").
+    pub key: String,
+    /// Serialized JSON payload.
+    pub data: String,
+    pub updated_ms: i64,
 }
 
 /// One finished malware scan on its way to the writer.
@@ -214,6 +238,7 @@ pub fn spawn_writer(conn: Arc<Mutex<Connection>>, mut rx: mpsc::Receiver<DbWrite
                                 DbWrite::Heartbeat { .. } => 1,
                                 DbWrite::Alerts { alerts } => alerts.len(),
                                 DbWrite::MalwareScan(_) => 1,
+                                DbWrite::AnomalyPersist { rows } => rows.len(),
                             };
                             buf.push(m);
                             if rows_pending >= BATCH_ROWS {
@@ -326,6 +351,19 @@ fn flush(conn: &Arc<Mutex<Connection>>, buf: &mut Vec<DbWrite>, rows_pending: &m
                     ],
                 ) {
                     warn!("insert malware scan failed: {e}");
+                }
+            }
+            DbWrite::AnomalyPersist { rows } => {
+                for r in rows {
+                    if let Err(e) = tx.execute(
+                        "INSERT INTO anomaly_state(agent_id, stream, key, data, updated_ms)
+                         VALUES (?1,?2,?3,?4,?5)
+                         ON CONFLICT(agent_id, stream, key)
+                         DO UPDATE SET data=excluded.data, updated_ms=excluded.updated_ms",
+                        params![r.agent_id, r.stream, r.key, r.data, r.updated_ms],
+                    ) {
+                        warn!("anomaly_state upsert failed: {e}");
+                    }
                 }
             }
         }
@@ -621,6 +659,44 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Read one `anomaly_state` row's JSON payload (M4).
+pub fn get_anomaly_row(
+    conn: &Connection,
+    agent_id: &str,
+    stream: &str,
+    key: &str,
+) -> Result<Option<String>> {
+    let res = conn.query_row(
+        "SELECT data FROM anomaly_state WHERE agent_id = ?1 AND stream = ?2 AND key = ?3",
+        params![agent_id, stream, key],
+        |r| r.get::<_, String>(0),
+    );
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Load all persisted anomaly state (M4 warm restart).
+pub fn load_anomaly_rows(conn: &Connection) -> Result<Vec<AnomalyRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT agent_id, stream, key, data, updated_ms FROM anomaly_state",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(AnomalyRow {
+                agent_id: r.get(0)?,
+                stream: r.get(1)?,
+                key: r.get(2)?,
+                data: r.get(3)?,
+                updated_ms: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 #[cfg(test)]

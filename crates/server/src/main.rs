@@ -5,6 +5,7 @@
 //!   * API port    — HTTPS (enrollment + REST + built-in dashboard)
 mod agent_port;
 mod advisory;
+mod anomaly;
 mod api;
 mod certs;
 mod config;
@@ -19,6 +20,7 @@ mod tls_listener;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -246,6 +248,44 @@ async fn run(
     let writer = db::spawn_writer(Arc::clone(&db), db_rx);
     info!("sqlite at {}", db_path.display());
 
+    // --- M4: anomaly engine — restore persisted baselines (warm restart) ---
+    let anomaly_engine = Arc::new(Mutex::new(anomaly::AnomalyEngine::new(cfg.anomaly.clone())));
+    {
+        let rows = {
+            let conn = db.lock().map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            db::load_anomaly_rows(&conn)?
+        };
+        let mut rates = Vec::new();
+        let mut docs = Vec::new();
+        for r in &rows {
+            let v: serde_json::Value = serde_json::from_str(&r.data).unwrap_or_default();
+            match r.stream.as_str() {
+                "rate" => rates.push(anomaly::PersistedStream {
+                    agent_id: r.agent_id.clone(),
+                    stream_key: r.key.clone(),
+                    mu: v.get("mu").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    m2: v.get("m2").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    samples: v.get("samples").and_then(|x| x.as_u64()).unwrap_or(0),
+                    bucket: v.get("bucket").and_then(|x| x.as_u64()).unwrap_or(0),
+                    updated_ms: r.updated_ms.max(0) as u64,
+                }),
+                "doc" => docs.push(anomaly::PersistedDoc {
+                    agent_id: r.agent_id.clone(),
+                    doc: v,
+                }),
+                // "inventory" rows are package snapshots read directly by
+                // agent_port::pkg_drift, not engine state.
+                _ => {}
+            }
+        }
+        let n = rates.len() + docs.len();
+        anomaly_engine
+            .lock()
+            .map_err(|e| anyhow::anyhow!("anomaly engine lock poisoned: {e}"))?
+            .restore(rates, docs);
+        info!("anomaly state restored: {n} rows");
+    }
+
     // --- PKI ---
     let pki = Arc::new(
         Pki::load_or_create(&cfg.data_dir.join("pki"), &cfg.server_names)
@@ -264,10 +304,31 @@ async fn run(
         db_tx: db_tx.clone(),
         rules: Arc::clone(&rules),
         scanner: Arc::clone(&scanner),
+        anomaly: Arc::clone(&anomaly_engine),
         ws_tx: ws_tx.clone(),
     };
     tokio::spawn(port.run(agent_listener));
     info!("agent port: {}", cfg.agent_listen);
+
+    // --- M4: persist anomaly state on a timer so restarts warm-start ---
+    {
+        let eng = Arc::clone(&anomaly_engine);
+        let tx = db_tx.clone();
+        let period = cfg.anomaly.persist_secs.max(5);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(period));
+            loop {
+                tick.tick().await;
+                let rows = drain_anomaly_rows(&eng, sentinel_common::now_ms().max(0) as u64);
+                if rows.is_empty() {
+                    continue;
+                }
+                if tx.send(db::DbWrite::AnomalyPersist { rows }).await.is_err() {
+                    break; // writer gone — server shutting down
+                }
+            }
+        });
+    }
 
     // --- HTTPS API + dashboard ---
     let api_tls = server_tls_config(&pki, None)?;
@@ -295,6 +356,13 @@ async fn run(
         .context("api server error")?;
 
     // Let the writer flush and exit.
+    // Final anomaly-state flush so the next start warm-starts from the last bucket.
+    {
+        let rows = drain_anomaly_rows(&anomaly_engine, sentinel_common::now_ms().max(0) as u64);
+        if !rows.is_empty() {
+            let _ = db_tx.send(db::DbWrite::AnomalyPersist { rows }).await;
+        }
+    }
     drop(db_tx);
     let _ = writer.await;
     info!("bye");
@@ -639,4 +707,37 @@ fn cves_cmd(
         rep.packages_without_source
     );
     Ok(())
+}
+
+/// Drain dirty anomaly state into DB rows (rate baselines + per-agent docs).
+fn drain_anomaly_rows(
+    eng: &Arc<Mutex<anomaly::AnomalyEngine>>,
+    now_ms: u64,
+) -> Vec<db::AnomalyRow> {
+    let (rates, docs) = {
+        let mut g = eng.lock().unwrap_or_else(|e| e.into_inner());
+        g.drain_dirty(now_ms)
+    };
+    let mut rows = Vec::with_capacity(rates.len() + docs.len());
+    for r in rates {
+        let data = serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_string());
+        rows.push(db::AnomalyRow {
+            agent_id: r.agent_id,
+            stream: "rate".to_string(),
+            key: r.stream_key,
+            data,
+            updated_ms: r.updated_ms as i64,
+        });
+    }
+    for d in docs {
+        let data = serde_json::to_string(&d.doc).unwrap_or_else(|_| "{}".to_string());
+        rows.push(db::AnomalyRow {
+            agent_id: d.agent_id,
+            stream: "doc".to_string(),
+            key: String::new(),
+            data,
+            updated_ms: now_ms as i64,
+        });
+    }
+    rows
 }

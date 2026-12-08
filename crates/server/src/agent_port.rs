@@ -18,6 +18,7 @@ use tokio_rustls::server::{TlsAcceptor, TlsStream};
 use tracing::{debug, info, warn};
 use x509_parser::parse_x509_certificate;
 
+use crate::anomaly;
 use crate::db::{self, AlertIn, DbWrite, MalwareScanIn, StoredRow};
 use crate::rules::{self, AlertCandidate};
 use crate::scanner;
@@ -32,6 +33,8 @@ pub struct AgentPort {
     pub rules: Arc<rules::RuleSet>,
     /// M3 malware scanner (YARA + IOCs), shared across connections.
     pub scanner: Arc<scanner::YaraScanner>,
+    /// M4 anomaly engine (EWMA/z-score + burst/novelty detectors).
+    pub anomaly: Arc<Mutex<anomaly::AnomalyEngine>>,
     /// Live alert/agent broadcasts for the dashboard WebSocket.
     pub ws_tx: tokio::sync::broadcast::Sender<String>,
 }
@@ -202,6 +205,28 @@ impl AgentPort {
     }
 
     fn push_events(&self, agent_id: String, events: Vec<Event>) {
+        let now_ms = sentinel_common::now_ms().max(0) as u64;
+
+        // --- M4 anomaly pass: the engine ingests every event kind ---
+        let mut findings: Vec<anomaly::Finding> = Vec::new();
+        {
+            let mut eng = self
+                .anomaly
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            findings.extend(eng.tick(now_ms));
+            for ev in &events {
+                findings.extend(eng.ingest(&agent_id, ev, now_ms));
+            }
+        }
+        // Package drift needs the DB (snapshots can be large, so they stay
+        // out of the engine's per-agent document).
+        for ev in &events {
+            if ev.kind == "inventory" {
+                findings.extend(self.pkg_drift(&agent_id, ev, now_ms));
+            }
+        }
+
         // --- detection pass on log events (M1: decoders + rules) ---
         let mut alerts: Vec<AlertIn> = Vec::new();
         for ev in &events {
@@ -218,6 +243,14 @@ impl AgentPort {
             }
             for cand in self.rules.evaluate(&agent_id, line) {
                 alerts.push(candidate_to_alert(&agent_id, cand, ev.ts_ms));
+            }
+        }
+        // Anomaly findings ride the same rules pipeline as synthetic lines,
+        // so severity, MITRE, group and dedup stay in rules.toml.
+        for f in &findings {
+            let line = format!("anomaly {}: {}", f.check, f.msg);
+            for cand in self.rules.evaluate(&agent_id, &line) {
+                alerts.push(candidate_to_alert(&agent_id, cand, f.ts_ms));
             }
         }
 
@@ -348,7 +381,136 @@ impl AgentPort {
             }
         }
     }
+
+    /// M4 package drift: diff the inventory's package set against the last
+    /// snapshot stored in the DB. The first inventory is the baseline.
+    /// Snapshots live in `anomaly_state`, not in the engine's document,
+    /// because a 20k-package map would bloat the per-agent doc.
+    fn pkg_drift(&self, agent_id: &str, ev: &Event, now_ms: u64) -> Vec<anomaly::Finding> {
+    let mut out = Vec::new();
+    let Some(arr) = ev
+        .payload
+        .get("packages")
+        .and_then(|p| p.get("packages"))
+        .and_then(Value::as_array)
+    else {
+        return out; // collect_packages off, or nothing reported
+    };
+    let mut map: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for p in arr {
+        let Some(name) = p.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let version = p
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("?")
+            .to_string();
+        map.insert(name.to_string(), version);
+    }
+    if map.is_empty() {
+        return out;
+    }
+    // BTreeMap serializes sorted, so the hash is order-stable.
+    let canon = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+    let hash = blake3::hash(canon.as_bytes()).to_hex().to_string();
+    let stored = {
+        let conn = match self.db.lock() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("db lock poisoned: {e}");
+                return out;
+            }
+        };
+        db::get_anomaly_row(&conn, agent_id, "inventory", "packages").unwrap_or(None)
+    };
+    let Some(stored) = stored else {
+        // First snapshot: baseline, no findings.
+        self.persist_pkg_snapshot(agent_id, &hash, &map, now_ms);
+        return out;
+    };
+    let v: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+    if v.get("hash").and_then(Value::as_str) == Some(hash.as_str()) {
+        return out; // unchanged
+    }
+    let old: std::collections::BTreeMap<String, String> = serde_json::from_value(
+        v.get("pkgs").cloned().unwrap_or(Value::Null),
+    )
+    .unwrap_or_default();
+
+    const BUDGET: usize = 8;
+    let mut truncated = 0usize;
+    for (name, ver) in &map {
+        match old.get(name) {
+            None => {
+                if out.len() < BUDGET {
+                    out.push(anomaly::Finding::new(
+                        "pkg_added",
+                        now_ms,
+                        format!("package installed: {name} {ver}"),
+                    ));
+                } else {
+                    truncated += 1;
+                }
+            }
+            Some(old_ver) if old_ver != ver => {
+                if out.len() < BUDGET {
+                    out.push(anomaly::Finding::new(
+                        "pkg_changed",
+                        now_ms,
+                        format!("package version changed: {name} {old_ver} -> {ver}"),
+                    ));
+                } else {
+                    truncated += 1;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    for name in old.keys() {
+        if !map.contains_key(name) {
+            if out.len() < BUDGET {
+                out.push(anomaly::Finding::new(
+                    "pkg_removed",
+                    now_ms,
+                    format!("package removed: {name}"),
+                ));
+            } else {
+                truncated += 1;
+            }
+        }
+    }
+    if truncated > 0 {
+        if let Some(last) = out.last_mut() {
+            last.msg
+                .push_str(&format!(" (+{truncated} more drift entries)"));
+        }
+    }
+    self.persist_pkg_snapshot(agent_id, &hash, &map, now_ms);
+    out
 }
+
+fn persist_pkg_snapshot(
+    &self,
+    agent_id: &str,
+    hash: &str,
+    map: &std::collections::BTreeMap<String, String>,
+    now_ms: u64,
+) {
+    let data = serde_json::json!({ "hash": hash, "pkgs": map }).to_string();
+    let row = db::AnomalyRow {
+        agent_id: agent_id.to_string(),
+        stream: "inventory".into(),
+        key: "packages".into(),
+        data,
+        updated_ms: now_ms as i64,
+    };
+    if let Err(e) = self.db_tx.try_send(DbWrite::AnomalyPersist { rows: vec![row] }) {
+        warn!("anomaly persist channel saturated or closed: {e}");
+    }
+    }
+    }
 
 fn candidate_to_alert(agent_id: &str, c: AlertCandidate, ts_ms: u64) -> AlertIn {
     let payload = serde_json::json!({

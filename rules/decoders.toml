@@ -38,3 +38,10 @@ regex = '^\[\s*(?P<ts>[\d.]+)\]\s+(?P<msg>.*)$'
 [[decoder]]
 name = "rootcheck"
 regex = '^rootcheck\s+(?P<check>\w+):\s*(?P<msg>.*)$'
+
+# Anomaly findings (M4): the server's anomaly engine synthesizes
+# "anomaly <check>: <msg>" lines and feeds them through this decoder, so
+# severity/MITRE/group/dedup live in rules.toml like every other alert.
+[[decoder]]
+name = "anomaly"
+regex = '^anomaly\s+(?P<check>\w+):\s*(?P<msg>.*)$'

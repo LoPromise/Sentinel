@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::anomaly::AnomalyConfig;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
@@ -16,6 +18,8 @@ pub struct ServerConfig {
     pub api_listen: String,
     /// DNS names the server cert should be valid for (agents verify this).
     pub server_names: Vec<String>,
+    /// M4 anomaly-detection knobs (EWMA/z-score baselines, burst detectors).
+    pub anomaly: AnomalyConfig,
 }
 
 impl Default for ServerConfig {
@@ -25,6 +29,7 @@ impl Default for ServerConfig {
             agent_listen: "0.0.0.0:8443".to_string(),
             api_listen: "0.0.0.0:9443".to_string(),
             server_names: vec!["localhost".to_string()],
+            anomaly: AnomalyConfig::default(),
         }
     }
 }
