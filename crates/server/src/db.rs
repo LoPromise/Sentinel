@@ -47,7 +47,11 @@ CREATE TABLE IF NOT EXISTS alerts (
     payload     TEXT NOT NULL,
     count       INTEGER NOT NULL DEFAULT 1,
     first_seen_ms INTEGER NOT NULL,
-    last_seen_ms  INTEGER NOT NULL
+    last_seen_ms  INTEGER NOT NULL,
+    acked_ms      INTEGER,
+    acked_by      TEXT NOT NULL DEFAULT '',
+    suppressed_ms INTEGER,
+    suppress_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_last_seen ON alerts(last_seen_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_dedup ON alerts(dedup_key);
@@ -276,6 +280,21 @@ pub fn open(path: &Path) -> Result<Connection> {
          PRAGMA busy_timeout=5000;",
     )?;
     conn.execute_batch(SCHEMA)?;
+    // M5-2 migration: ack/suppress columns on alerts landed after the first
+    // releases shipped. CREATE TABLE IF NOT EXISTS never touches existing
+    // tables, so converge old databases with a guarded ALTER.
+    let has_ack: bool = conn
+        .prepare("SELECT acked_ms FROM alerts LIMIT 0")
+        .map(|_| true)
+        .unwrap_or(false);
+    if !has_ack {
+        conn.execute_batch(
+            "ALTER TABLE alerts ADD COLUMN acked_ms INTEGER;
+             ALTER TABLE alerts ADD COLUMN acked_by TEXT NOT NULL DEFAULT '';
+             ALTER TABLE alerts ADD COLUMN suppressed_ms INTEGER;
+             ALTER TABLE alerts ADD COLUMN suppress_reason TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
     Ok(conn)
 }
 
@@ -485,6 +504,36 @@ pub fn insert_enrollment_key(conn: &Connection, key: &str, uses: i64) -> Result<
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct EnrollmentKeyRow {
+    pub key: String,
+    pub uses_remaining: i64,
+    pub created_ms: i64,
+}
+
+/// All enrollment keys, newest first (M5-2 UI + CLI `list-keys`).
+pub fn list_enrollment_keys(conn: &Connection) -> Result<Vec<EnrollmentKeyRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT key, uses_remaining, created_ms FROM enrollment_keys ORDER BY created_ms DESC, key",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(EnrollmentKeyRow {
+                key: r.get(0)?,
+                uses_remaining: r.get(1)?,
+                created_ms: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Revoke (delete) an enrollment key. Returns false if it did not exist.
+pub fn revoke_enrollment_key(conn: &Connection, key: &str) -> Result<bool> {
+    let changed = conn.execute("DELETE FROM enrollment_keys WHERE key = ?1", params![key])?;
+    Ok(changed > 0)
+}
+
 /// Atomically consume one use of `key` and register the agent. Returns Ok(false)
 /// if the key is unknown/exhausted; Err on db failure (transaction rolled back).
 pub fn consume_key_and_insert_agent(
@@ -558,6 +607,34 @@ pub fn recent_events(conn: &Connection, agent_id: &str, limit: i64) -> Result<Ve
     Ok(rows)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct FleetEventRow {
+    pub agent_id: String,
+    pub kind: String,
+    pub ts_ms: i64,
+    pub payload: serde_json::Value,
+}
+
+/// Newest events across the whole fleet (M5-2 dashboard ticker).
+pub fn recent_events_fleet(conn: &Connection, limit: i64) -> Result<Vec<FleetEventRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT agent_id, kind, ts_ms, payload FROM events
+         ORDER BY ts_ms DESC, id DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            let payload: String = r.get(3)?;
+            Ok(FleetEventRow {
+                agent_id: r.get(0)?,
+                kind: r.get(1)?,
+                ts_ms: r.get(2)?,
+                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::String(payload)),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub fn stats(conn: &Connection) -> Result<Stats> {
     let agents: i64 = conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
     let events: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
@@ -583,34 +660,120 @@ pub struct AlertRow {
     pub count: i64,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
+    pub acked_ms: Option<i64>,
+    pub acked_by: String,
+    pub suppressed_ms: Option<i64>,
+    pub suppress_reason: String,
 }
 
-pub fn list_alerts(conn: &Connection, limit: i64) -> Result<Vec<AlertRow>> {
+/// Server-side filters for the alerts list (M5-2 web UI). All optional;
+/// None means "no constraint".
+#[derive(Debug, Default)]
+pub struct AlertFilter {
+    pub agent: Option<String>,
+    pub rule_id: Option<i64>,
+    pub level_min: Option<i64>,
+    pub level_max: Option<i64>,
+    pub since_ms: Option<i64>,
+    /// Some(true): acknowledged only; Some(false): unacknowledged only.
+    pub acked: Option<bool>,
+    /// Some(true): suppressed only; Some(false): not suppressed.
+    pub suppressed: Option<bool>,
+    /// Substring match (LIKE) on description or agent_id.
+    pub q: Option<String>,
+}
+
+pub fn list_alerts_filtered(
+    conn: &Connection,
+    f: &AlertFilter,
+    limit: i64,
+) -> Result<Vec<AlertRow>> {
+    let q_pattern = f
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{s}%"));
     let mut stmt = conn.prepare(
         "SELECT id, agent_id, rule_id, level, grp, description, mitre, payload,
-                count, first_seen_ms, last_seen_ms
-         FROM alerts ORDER BY last_seen_ms DESC, id DESC LIMIT ?1",
+                count, first_seen_ms, last_seen_ms, acked_ms, acked_by, suppressed_ms, suppress_reason
+         FROM alerts
+         WHERE (?1 IS NULL OR agent_id = ?1)
+           AND (?2 IS NULL OR rule_id = ?2)
+           AND (?3 IS NULL OR level >= ?3)
+           AND (?4 IS NULL OR level <= ?4)
+           AND (?5 IS NULL OR last_seen_ms >= ?5)
+           AND (?6 IS NULL OR (acked_ms IS NOT NULL) = ?6)
+           AND (?7 IS NULL OR (suppressed_ms IS NOT NULL) = ?7)
+           AND (?8 IS NULL OR description LIKE ?8 OR agent_id LIKE ?8)
+         ORDER BY last_seen_ms DESC, id DESC LIMIT ?9",
     )?;
     let rows = stmt
-        .query_map(params![limit], |r| {
-            let mitre: String = r.get(6)?;
-            let payload: String = r.get(7)?;
-            Ok(AlertRow {
-                id: r.get(0)?,
-                agent_id: r.get(1)?,
-                rule_id: r.get(2)?,
-                level: r.get(3)?,
-                group: r.get(4)?,
-                description: r.get(5)?,
-                mitre: serde_json::from_str(&mitre).unwrap_or_default(),
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::String(payload)),
-                count: r.get(8)?,
-                first_seen_ms: r.get(9)?,
-                last_seen_ms: r.get(10)?,
-            })
-        })?
+        .query_map(
+            params![
+                f.agent.as_deref(),
+                f.rule_id,
+                f.level_min,
+                f.level_max,
+                f.since_ms,
+                f.acked,
+                f.suppressed,
+                q_pattern,
+                limit,
+            ],
+            |r| {
+                let mitre: String = r.get(6)?;
+                let payload: String = r.get(7)?;
+                Ok(AlertRow {
+                    id: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    rule_id: r.get(2)?,
+                    level: r.get(3)?,
+                    group: r.get(4)?,
+                    description: r.get(5)?,
+                    mitre: serde_json::from_str(&mitre).unwrap_or_default(),
+                    payload: serde_json::from_str(&payload)
+                        .unwrap_or(serde_json::Value::String(payload)),
+                    count: r.get(8)?,
+                    first_seen_ms: r.get(9)?,
+                    last_seen_ms: r.get(10)?,
+                    acked_ms: r.get(11)?,
+                    acked_by: r.get(12)?,
+                    suppressed_ms: r.get(13)?,
+                    suppress_reason: r.get(14)?,
+                })
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// Mark an alert acknowledged by `username`. Returns false if no such alert.
+pub fn ack_alert(conn: &Connection, id: i64, username: &str, ts_ms: i64) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE alerts SET acked_ms = ?2, acked_by = ?3 WHERE id = ?1",
+        params![id, ts_ms, username],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Suppress an alert (muted in the UI) with a reason. Returns false if none.
+pub fn suppress_alert(conn: &Connection, id: i64, reason: &str, ts_ms: i64) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE alerts SET suppressed_ms = ?2, suppress_reason = ?3 WHERE id = ?1",
+        params![id, ts_ms, reason],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Clear ack/suppress state on an alert. Returns false if none.
+pub fn clear_alert_state(conn: &Connection, id: i64) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE alerts SET acked_ms = NULL, acked_by = '', suppressed_ms = NULL, \
+         suppress_reason = '' WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(changed > 0)
 }
 
 #[derive(Debug, Clone, Serialize)]

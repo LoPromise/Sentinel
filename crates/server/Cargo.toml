@@ -21,6 +21,7 @@ rcgen = { version = "0.14.11", features = ["x509-parser"] }
 regex = "1.13.2"
 rpassword = "7.4"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rust-embed = "8.9"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pemfile = "2.2.0"
 sentinel-common = { version = "0.1.0", path = "../common" }

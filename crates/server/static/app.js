@@ -1,0 +1,701 @@
+/* SENTINEL web UI — vanilla JS, hash-routed, no build step, no deps.
+ * Served embedded by the server (rust-embed). All mutation actions are
+ * admin-only server-side; viewers see the UI with actions disabled.
+ *
+ * Pages: #/ dashboard, #/alerts, #/agents, #/agent/<id>, #/vulns,
+ *        #/rules, #/sca, #/ar, #/settings
+ * Live stream: /api/v1/ws broadcasts {"type":"alert"|"agent", ...}.
+ */
+"use strict";
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtTime = (ms) => ms ? new Date(ms).toLocaleString() : "—";
+const ago = (ms) => {
+  if (!ms) return "never";
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return s + "s ago";
+  if (s < 3600) return Math.floor(s / 60) + "m ago";
+  if (s < 86400) return Math.floor(s / 3600) + "h ago";
+  return Math.floor(s / 86400) + "d ago";
+};
+
+const state = {
+  me: null,          // {authenticated, auth_enabled, username, role}
+  ws: null,
+  alertsCache: [],   // last fetched alerts (for drawer)
+};
+
+const isAdmin = () => !state.me || !state.me.auth_enabled || state.me.role === "admin";
+
+/* ------------------------------------------------------------------ API */
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: opts.body ? { "Content-Type": "application/json" } : {},
+    ...opts,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+  if (res.status === 401 && state.me && state.me.auth_enabled) {
+    state.me.authenticated = false;
+    showLogin();
+    throw new Error("not authenticated");
+  }
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!res.ok) {
+    const msg = (data && data.error) || text || ("HTTP " + res.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+/* ------------------------------------------------------------ login UI */
+
+function showLogin() { $("#login").classList.remove("hidden"); $("#drawer").classList.add("hidden"); }
+function hideLogin() { $("#login").classList.add("hidden"); }
+
+$("#loginform").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const err = $("#login-err");
+  err.classList.add("hidden");
+  try {
+    await api("/api/v1/auth/login", {
+      method: "POST",
+      body: { username: $("#login-user").value, password: $("#login-pass").value },
+    });
+    $("#login-pass").value = "";
+    hideLogin();
+    await boot();
+  } catch (e) {
+    err.textContent = e.message;
+    err.classList.remove("hidden");
+  }
+});
+
+async function logout() {
+  try { await api("/api/v1/auth/logout", { method: "POST" }); } catch {}
+  location.reload();
+}
+
+/* --------------------------------------------------------------- shell */
+
+function renderUserChip() {
+  const chip = $("#userchip");
+  if (!state.me || !state.me.auth_enabled) { chip.classList.add("hidden"); return; }
+  chip.classList.remove("hidden");
+  chip.innerHTML = esc(state.me.username) + " (" + esc(state.me.role) + ")" +
+    (isAdmin() ? "" : " <span title='read-only'>👁</span>") +
+    " <button id='logoutbtn'>logout</button>";
+  $("#logoutbtn").onclick = logout;
+}
+
+function renderAuthBanner() {
+  const b = $("#authbanner");
+  if (state.me && !state.me.auth_enabled) {
+    b.textContent = "⚠ Authentication is DISABLED — anyone with network access can read and mutate everything. " +
+      "Set argon2id password hashes in the [auth] section (sentinel-server hash-password).";
+    b.className = "banner warnbanner";
+  } else {
+    b.classList.add("hidden");
+  }
+}
+
+function setActiveNav(page) {
+  $$("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.page === page));
+}
+
+/* ------------------------------------------------------------ WS stream */
+
+function connectWS() {
+  if (state.ws) { try { state.ws.close(); } catch {} }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  let ws;
+  try { ws = new WebSocket(proto + "://" + location.host + "/api/v1/ws"); }
+  catch { scheduleWS(); return; }
+  state.ws = ws;
+  ws.onopen = () => $("#wsdot").className = "wsdot on";
+  ws.onclose = () => { $("#wsdot").className = "wsdot off"; scheduleWS(); };
+  ws.onerror = () => { try { ws.close(); } catch {} };
+  ws.onmessage = (ev) => {
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === "alert") {
+      prependTicker(m);
+      bumpAlertCount();
+    } else if (m.type === "agent") {
+      updateAgentDot(m.agent_id, m.status);
+    }
+  };
+}
+let wsTimer = null;
+function scheduleWS() { clearTimeout(wsTimer); wsTimer = setTimeout(connectWS, 3000); }
+
+function prependTicker(m) {
+  const box = $("#ticker");
+  if (!box) return;
+  const row = document.createElement("div");
+  row.className = "row";
+  row.innerHTML = "<span class='dim mono'>" + esc(new Date(m.ts_ms || Date.now()).toLocaleTimeString()) + "</span> " +
+    "<span class='badge lvl-" + lvlClass(m.level) + "'>L" + esc(m.level) + "</span> " +
+    "<b>" + esc(m.agent_id) + "</b> rule " + esc(m.rule_id) + " — " + esc(m.description);
+  box.prepend(row);
+  while (box.children.length > 60) box.lastChild.remove();
+}
+function bumpAlertCount() {
+  const el = $("#stat-alerts");
+  if (el) el.textContent = String(parseInt(el.textContent || "0", 10) + 1);
+}
+function updateAgentDot(agentId, status) {
+  const dot = document.querySelector("[data-agent-dot='" + CSS.escape(agentId) + "']");
+  if (dot) dot.className = "dot " + (status === "online" ? "on" : "off");
+}
+
+/* ------------------------------------------------------------- helpers */
+
+function lvlClass(level) {
+  if (level >= 12) return "crit";
+  if (level >= 8) return "high";
+  if (level >= 4) return "med";
+  return "low";
+}
+function lvlBadge(level) {
+  return "<span class='badge lvl-" + lvlClass(level) + "'>" + level + "</span>";
+}
+function openDrawer(html) {
+  $("#drawer-body").innerHTML = html;
+  $("#drawer").classList.remove("hidden");
+  const close = $("#drawer-close");
+  if (close) close.onclick = closeDrawer;
+}
+function closeDrawer() { $("#drawer").classList.add("hidden"); }
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+
+async function loadView() {
+  const hash = location.hash || "#/";
+  const view = $("#view");
+  try {
+    if (hash === "#/" || hash === "") await pageDashboard(view);
+    else if (hash.startsWith("#/alerts")) await pageAlerts(view);
+    else if (hash.startsWith("#/agent/")) await pageAgentDetail(view, decodeURIComponent(hash.slice(8)));
+    else if (hash === "#/agents") await pageAgents(view);
+    else if (hash === "#/vulns") await pageVulns(view);
+    else if (hash === "#/rules") await pageRules(view);
+    else if (hash.startsWith("#/sca/")) await pageScaDetail(view, decodeURIComponent(hash.slice(6)));
+    else if (hash === "#/sca") await pageSca(view);
+    else if (hash === "#/ar") await pageAR(view);
+    else if (hash === "#/settings") await pageSettings(view);
+    else view.innerHTML = "<h1>404</h1><p>unknown route <code>" + esc(hash) + "</code></p>";
+  } catch (e) {
+    view.innerHTML = "<h1>error</h1><p class='err'>" + esc(e.message) + "</p>";
+  }
+}
+window.addEventListener("hashchange", loadView);
+
+/* ------------------------------------------------------------- pages */
+
+async function pageDashboard(view) {
+  setActiveNav("dashboard");
+  const [stats, agents, alerts] = await Promise.all([
+    api("/api/v1/stats"),
+    api("/api/v1/agents"),
+    api("/api/v1/alerts?limit=10"),
+  ]);
+  const online = agents.filter((a) => a.last_seen_ms && Date.now() - a.last_seen_ms < 120000).length;
+  const unacked = alerts.filter((a) => !a.acked_ms).length;
+
+  view.innerHTML =
+    "<h1>Dashboard</h1>" +
+    "<div class='cards'>" +
+      card(online + " / " + agents.length, "agents online", "stat-agents") +
+      card(stats.alerts, "alerts total", "stat-alerts") +
+      card(unacked, "unacknowledged (recent)") +
+      card(stats.events, "events") +
+      card(stats.enrollment_keys, "active enroll keys") +
+    "</div>" +
+    "<div class='grid2'>" +
+      "<div><h2>Agents</h2>" + agentTable(agents) + "</div>" +
+      "<div><h2>Live event stream</h2><div id='ticker' class='ticker'>" +
+        "<div class='empty'>waiting for events…</div></div></div>" +
+    "</div>" +
+    "<h2>Recent alerts</h2>" + alertsTable(alerts, true);
+  // Prime the ticker with the newest stored events so it isn't empty.
+  try {
+    const evs = await api("/api/v1/events?limit=20");
+    const box = $("#ticker");
+    if (box && evs.length) {
+      box.innerHTML = "";
+      for (const e of evs.reverse()) {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.innerHTML = "<span class='dim mono'>" + esc(fmtTime(e.ts_ms)) + "</span> " +
+          "<b>" + esc(e.agent_id) + "</b> " + esc(e.kind);
+        box.append(row);
+      }
+    }
+  } catch {}
+}
+
+function card(num, lbl, id) {
+  return "<div class='card'><div class='num'" + (id ? " id='" + id + "'" : "") + ">" + esc(num) +
+    "</div><div class='lbl'>" + esc(lbl) + "</div></div>";
+}
+
+function agentTable(agents) {
+  if (!agents.length) return "<div class='empty'>No agents enrolled yet. Mint a key with " +
+    "<code>sentinel-server new-key</code> and run <code>sentinel-agent enroll</code>.</div>";
+  return "<table><tr><th></th><th>agent</th><th>hostname</th><th>last seen</th><th>rss</th></tr>" +
+    agents.map((a) => {
+      const on = a.last_seen_ms && Date.now() - a.last_seen_ms < 120000;
+      const dot = a.last_seen_ms ? (on ? "on" : "off") : "unknown";
+      return "<tr class='clickable' onclick=\"location.hash='#/agent/" + encodeURIComponent(a.agent_id) + "'\">" +
+        "<td><span class='dot " + dot + "' data-agent-dot='" + esc(a.agent_id) + "'></span></td>" +
+        "<td class='mono'>" + esc(a.agent_id.slice(0, 13)) + "…</td>" +
+        "<td>" + esc(a.hostname || "—") + "</td>" +
+        "<td>" + ago(a.last_seen_ms) + "</td>" +
+        "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td></tr>";
+    }).join("") + "</table>";
+}
+
+function alertsTable(alerts, compact) {
+  if (!alerts.length) return "<div class='empty'>No alerts.</div>";
+  return "<table><tr><th>time</th><th>agent</th><th>rule</th><th>lvl</th><th>description</th>" +
+    (compact ? "" : "<th>state</th><th>×</th>") + "</tr>" +
+    alerts.map((a) =>
+      "<tr class='clickable' onclick=\"openAlert(" + a.id + ")\">" +
+      "<td class='mono'>" + esc(fmtTime(a.last_seen_ms)) + "</td>" +
+      "<td class='mono'>" + esc(a.agent_id.slice(0, 13)) + "…</td>" +
+      "<td>" + a.rule_id + "</td>" +
+      "<td>" + lvlBadge(a.level) + "</td>" +
+      "<td>" + esc(a.description) + (a.count > 1 ? " <span class='dim'>×" + a.count + "</span>" : "") + "</td>" +
+      (compact ? "" :
+        "<td>" + (a.acked_ms ? "<span class='badge acked'>acked</span> " : "") +
+          (a.suppressed_ms ? "<span class='badge supp'>suppressed</span>" : "") + "</td>" +
+        "<td>" + (a.suppressed_ms ? "🔕" : "") + "</td>") +
+      "</tr>").join("") + "</table>";
+}
+
+async function openAlert(id) {
+  try {
+    const alerts = await api("/api/v1/alerts?limit=500");
+    const a = alerts.find((x) => x.id === id);
+    if (!a) return;
+    state.alertsCache = alerts;
+    const can = isAdmin();
+    openDrawer(
+      "<button class='close' id='drawer-close'>✕ close</button>" +
+      "<h2>Alert #" + a.id + "</h2>" +
+      "<div class='kv'>" +
+        "<div class='k'>agent</div><div class='mono'>" + esc(a.agent_id) + "</div>" +
+        "<div class='k'>rule</div><div>" + a.rule_id + " (" + esc(a.group) + ")</div>" +
+        "<div class='k'>level</div><div>" + lvlBadge(a.level) + "</div>" +
+        "<div class='k'>description</div><div>" + esc(a.description) + "</div>" +
+        "<div class='k'>first seen</div><div>" + esc(fmtTime(a.first_seen_ms)) + "</div>" +
+        "<div class='k'>last seen</div><div>" + esc(fmtTime(a.last_seen_ms)) + " (×" + a.count + ")</div>" +
+        "<div class='k'>acked</div><div>" + (a.acked_ms ? esc(fmtTime(a.acked_ms)) + " by " + esc(a.acked_by) : "no") + "</div>" +
+        "<div class='k'>suppressed</div><div>" + (a.suppressed_ms ? esc(fmtTime(a.suppressed_ms)) + " — " + esc(a.suppress_reason) : "no") + "</div>" +
+        (a.mitre && a.mitre.length ? "<div class='k'>MITRE</div><div>" +
+          a.mitre.map((t) => "<span class='mitre-tag'>" + esc(t) + "</span>").join("") + "</div>" : "") +
+      "</div>" +
+      (can ? "<div style='display:flex;gap:8px;margin:12px 0'>" +
+        "<button class='primary' id='ackbtn'" + (a.acked_ms ? " disabled" : "") + ">Acknowledge</button>" +
+        "<button id='supbtn'>Suppress…</button>" +
+        "<button id='clrbtn'" + (!a.acked_ms && !a.suppressed_ms ? " disabled" : "") + ">Clear state</button>" +
+        "</div>" : "<p class='dim'>read-only role — actions disabled</p>") +
+      "<h2>payload</h2><pre class='json'>" + esc(JSON.stringify(a.payload, null, 2)) + "</pre>"
+    );
+    if (can) {
+      $("#ackbtn").onclick = async () => {
+        await api("/api/v1/alerts/" + a.id + "/ack", { method: "POST" });
+        closeDrawer(); loadView();
+      };
+      $("#supbtn").onclick = async () => {
+        const reason = prompt("Suppress reason:", "");
+        if (reason === null) return;
+        await api("/api/v1/alerts/" + a.id + "/suppress", { method: "POST", body: { reason } });
+        closeDrawer(); loadView();
+      };
+      $("#clrbtn").onclick = async () => {
+        await api("/api/v1/alerts/" + a.id + "/clear-state", { method: "POST" });
+        closeDrawer(); loadView();
+      };
+    }
+  } catch (e) { alert(e.message); }
+}
+
+async function pageAlerts(view) {
+  setActiveNav("alerts");
+  const params = new URLSearchParams(location.hash.split("?")[1] || "");
+  const qs = [];
+  const get = (k) => params.get(k);
+  if (get("q")) qs.push("q=" + encodeURIComponent(get("q")));
+  if (get("agent")) qs.push("agent=" + encodeURIComponent(get("agent")));
+  if (get("rule_id")) qs.push("rule_id=" + encodeURIComponent(get("rule_id")));
+  if (get("level_min")) qs.push("level_min=" + encodeURIComponent(get("level_min")));
+  if (get("level_max")) qs.push("level_max=" + encodeURIComponent(get("level_max")));
+  if (get("acked")) qs.push("acked=" + encodeURIComponent(get("acked")));
+  if (get("suppressed")) qs.push("suppressed=" + encodeURIComponent(get("suppressed")));
+  if (get("limit")) qs.push("limit=" + encodeURIComponent(get("limit")));
+  const alerts = await api("/api/v1/alerts" + (qs.length ? "?" + qs.join("&") : ""));
+
+  view.innerHTML =
+    "<h1>Alerts</h1>" +
+    "<div class='filters'>" +
+      "<label>search <input id='f-q' placeholder='description or agent' value='" + esc(get("q") || "") + "'></label>" +
+      "<label>agent <input id='f-agent' value='" + esc(get("agent") || "") + "'></label>" +
+      "<label>rule id <input id='f-rule' value='" + esc(get("rule_id") || "") + "' size='6'></label>" +
+      "<label>min lvl <input id='f-lmin' value='" + esc(get("level_min") || "") + "' size='4'></label>" +
+      "<label>max lvl <input id='f-lmax' value='" + esc(get("level_max") || "") + "' size='4'></label>" +
+      "<label>acked <select id='f-ack'><option value=''>any</option><option value='1'" +
+        (get("acked") === "1" ? " selected" : "") + ">yes</option><option value='0'" +
+        (get("acked") === "0" ? " selected" : "") + ">no</option></select></label>" +
+      "<label>suppressed <select id='f-supp'><option value=''>any</option><option value='1'" +
+        (get("suppressed") === "1" ? " selected" : "") + ">yes</option><option value='0'" +
+        (get("suppressed") === "0" ? " selected" : "") + ">no</option></select></label>" +
+      "<label>limit <input id='f-limit' value='" + esc(get("limit") || "200") + "' size='5'></label>" +
+      "<button id='f-go' class='primary'>Filter</button>" +
+      "<button id='f-clear'>Reset</button>" +
+    "</div>" + alertsTable(alerts, false);
+
+  $("#f-go").onclick = () => {
+    const p = new URLSearchParams();
+    const val = (id, k) => { const v = $("#" + id).value.trim(); if (v) p.set(k, v); };
+    val("f-q", "q"); val("f-agent", "agent"); val("f-rule", "rule_id");
+    val("f-lmin", "level_min"); val("f-lmax", "level_max");
+    val("f-ack", "acked"); val("f-supp", "suppressed"); val("f-limit", "limit");
+    location.hash = "#/alerts" + (p.toString() ? "?" + p.toString() : "");
+  };
+  $("#f-clear").onclick = () => { location.hash = "#/alerts"; };
+}
+
+async function pageAgents(view) {
+  setActiveNav("agents");
+  const [agents, fleet] = await Promise.all([
+    api("/api/v1/agents"),
+    api("/api/v1/cves/fleet").catch(() => []),
+  ]);
+  const hits = {};
+  for (const f of fleet) if (Array.isArray(f.cve_hits)) hits[f.agent_id] = f.cve_hits.length;
+  if (!agents.length) {
+    view.innerHTML = "<h1>Agents</h1><div class='empty'>No agents enrolled yet.</div>";
+    return;
+  }
+  view.innerHTML = "<h1>Agents</h1>" +
+    "<table><tr><th></th><th>agent</th><th>hostname</th><th>enrolled</th><th>last seen</th><th>CVE hits</th><th>rss</th></tr>" +
+    agents.map((a) => {
+      const on = a.last_seen_ms && Date.now() - a.last_seen_ms < 120000;
+      const dot = a.last_seen_ms ? (on ? "on" : "off") : "unknown";
+      const h = hits[a.agent_id];
+      return "<tr class='clickable' onclick=\"location.hash='#/agent/" + encodeURIComponent(a.agent_id) + "'\">" +
+        "<td><span class='dot " + dot + "'></span></td>" +
+        "<td class='mono'>" + esc(a.agent_id) + "</td>" +
+        "<td>" + esc(a.hostname || "—") + "</td>" +
+        "<td class='mono'>" + esc(fmtTime(a.enrolled_ms)) + "</td>" +
+        "<td>" + ago(a.last_seen_ms) + "</td>" +
+        "<td>" + (h === undefined ? "<span class='dim'>no feed/inventory</span>" :
+          (h > 0 ? "<b class='err'>" + h + "</b>" : "<span class='ok'>0</span>")) + "</td>" +
+        "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td></tr>";
+    }).join("") + "</table>";
+}
+
+async function pageAgentDetail(view, id) {
+  setActiveNav("agents");
+  view.innerHTML = "<h1>Agent " + esc(id) + "</h1><p class='dim'>loading…</p>";
+  const [cves, events, sca] = await Promise.all([
+    api("/api/v1/agents/" + encodeURIComponent(id) + "/cves").catch((e) => ({ error: e.message })),
+    api("/api/v1/agents/" + encodeURIComponent(id) + "/events?limit=30").catch(() => []),
+    api("/api/v1/sca/" + encodeURIComponent(id)).catch(() => []),
+  ]);
+
+  let cveHtml;
+  if (cves.error) {
+    cveHtml = "<p class='err'>" + esc(cves.error) + "</p>";
+  } else {
+    cveHtml =
+      "<div class='cards'>" +
+        card(cves.hit_count, "CVE hits") +
+        card(cves.packages_checked, "packages checked") +
+        card(cves.feed_refreshed_ms ? fmtTime(cves.feed_refreshed_ms) : "—", "feed refreshed") +
+      "</div>" +
+      (cves.hits.length
+        ? "<table><tr><th>CVE</th><th>pkg</th><th>installed</th><th>fixed</th><th>status</th><th>urgency</th><th>CVSS</th></tr>" +
+          cves.hits.map((h) =>
+            "<tr><td class='mono'>" + esc(h.cve) + "</td>" +
+            "<td class='mono'>" + esc(h.binary_pkg) + "</td>" +
+            "<td class='mono'>" + esc(h.installed) + "</td>" +
+            "<td>" + (h.fixed_version ? "<span class='badge fix'>" + esc(h.fixed_version) + "</span>" : "<span class='dim'>none</span>") + "</td>" +
+            "<td>" + esc(h.status) + "</td>" +
+            "<td>" + lvlBadge(h.urgency === "critical" ? 15 : h.urgency === "high" ? 10 : h.urgency === "medium" ? 6 : 2) + "</td>" +
+            "<td>" + (h.nvd_score != null ? h.nvd_score.toFixed(1) + " " + esc(h.nvd_severity || "") : "—") + "</td></tr>"
+          ).join("") + "</table>"
+        : "<div class='empty'>No CVE hits — packages match the feed.</div>");
+  }
+
+  const fim = events.filter((e) => e.kind.includes("fim"));
+  view.innerHTML =
+    "<h1>Agent " + esc(id) + " <a class='dim' style='font-size:12px' href='#/agents'>← all agents</a></h1>" +
+    "<h2>CVE findings (headline)</h2>" + cveHtml +
+    "<div class='grid2'><div><h2>Recent events</h2>" +
+      (events.length ? "<table><tr><th>time</th><th>kind</th></tr>" +
+        events.map((e) => "<tr><td class='mono'>" + esc(fmtTime(e.ts_ms)) + "</td><td>" + esc(e.kind) + "</td></tr>").join("") +
+        "</table>" : "<div class='empty'>no events</div>") + "</div>" +
+    "<div><h2>SCA results</h2>" +
+      (sca.length ? "<table><tr><th>policy</th><th>check</th><th>result</th><th>exit</th></tr>" +
+        sca.map((s) => "<tr><td>" + esc(s.policy_id) + "</td><td class='mono'>" + esc(s.check_id) + "</td>" +
+          "<td>" + (s.passed ? "<span class='ok'>pass</span>" : "<span class='err'>fail</span>") + "</td>" +
+          "<td>" + s.exit_code + "</td></tr>").join("") + "</table>"
+        : "<div class='empty'>no SCA results</div>") +
+      (fim.length ? "<h2>FIM changes (" + fim.length + ")</h2><div class='dim'>see events above</div>" : "") +
+    "</div></div>";
+}
+
+async function pageVulns(view) {
+  setActiveNav("vulns");
+  view.innerHTML = "<h1>Vulnerabilities</h1><p class='dim'>matching fleet inventory against debsecan feeds…</p>";
+  const data = await api("/api/v1/cves/fleet_hits");
+  if (!data.cves.length) {
+    view.innerHTML = "<h1>Vulnerabilities</h1><div class='empty'>No CVE hits across the fleet." +
+      (data.agents_no_inventory.length ? " (no inventory: " + esc(data.agents_no_inventory.join(", ")) + ")" : "") + "</div>";
+    return;
+  }
+  view.innerHTML =
+    "<h1>Vulnerabilities <span class='dim' style='font-size:13px'>(" + data.cves.length + " CVEs, suites: " +
+      esc(data.suites.join(", ")) + ")</span></h1>" +
+    (data.agents_no_inventory.length
+      ? "<p class='warn'>agents without inventory: " + esc(data.agents_no_inventory.join(", ")) + "</p>" : "") +
+    "<table><tr><th></th><th>CVE</th><th>CVSS</th><th>severity</th><th>urgency</th><th>fix available?</th><th>agents</th><th>packages</th></tr>" +
+    data.cves.map((c, i) =>
+      "<tr class='clickable' onclick='toggleVuln(" + i + ")'>" +
+      "<td id='vuln-arrow-" + i + "'>▸</td>" +
+      "<td class='mono'>" + esc(c.cve) + "</td>" +
+      "<td>" + (c.nvd_score != null ? c.nvd_score.toFixed(1) : "—") + "</td>" +
+      "<td>" + esc(c.nvd_severity || "—") + "</td>" +
+      "<td>" + lvlBadge(c.urgency === "critical" ? 15 : c.urgency === "high" ? 10 : c.urgency === "medium" ? 6 : 2) + "</td>" +
+      "<td>" + (c.fixed_version ? "<span class='badge fix'>" + esc(c.fixed_version) + "</span>" : "<span class='dim'>no</span>") + "</td>" +
+      "<td>" + c.agents.length + "</td>" +
+      "<td>" + c.packages.map((p) => esc(p.package) + "@" + esc(p.installed)).join(", ") + "</td></tr>" +
+      "<tr id='vuln-detail-" + i + "' class='hidden'><td></td><td colspan='7'>" +
+        "<table><tr><th>agent</th><th>package</th><th>installed</th><th>status</th></tr>" +
+        c.agents.map((ag) => "<tr>" + c.packages.map((p) =>
+          "<td class='mono'>" + esc(ag) + "</td><td class='mono'>" + esc(p.package) + "</td>" +
+          "<td class='mono'>" + esc(p.installed) + "</td><td>" + esc(p.status) + "</td>").join("") + "</tr>").join("") +
+        "</table></td></tr>"
+    ).join("") + "</table>";
+}
+window.toggleVuln = (i) => {
+  const row = $("#vuln-detail-" + i);
+  const arrow = $("#vuln-arrow-" + i);
+  const hidden = row.classList.toggle("hidden");
+  arrow.textContent = hidden ? "▸" : "▾";
+};
+
+async function pageRules(view) {
+  setActiveNav("rules");
+  const data = await api("/api/v1/rules");
+  const rules = data.rules || [];
+  const decoders = data.decoders || [];
+  view.innerHTML =
+    "<h1>Rules &amp; Decoders <span class='dim' style='font-size:13px'>(read-only in v1 — edit the rules file on the server)</span></h1>" +
+    "<h2>Rules (" + rules.length + ")</h2>" +
+    "<table><tr><th>id</th><th>level</th><th>group</th><th>description</th><th>MITRE</th><th>dedup</th></tr>" +
+    (rules.length ? rules.map((r) =>
+      "<tr><td class='mono'>" + r.id + "</td>" +
+      "<td>" + lvlBadge(r.level) + "</td>" +
+      "<td>" + esc(r.group) + "</td>" +
+      "<td>" + esc(r.description) + "</td>" +
+      "<td>" + (r.mitre || []).map((t) => "<span class='mitre-tag'>" + esc(t) + "</span>").join("") + "</td>" +
+      "<td>" + (r.dedup_secs ? r.dedup_secs + "s" : "—") + "</td></tr>").join("")
+      : "<tr><td colspan='6' class='empty'>no rules loaded</td></tr>") +
+    "</table>" +
+    "<h2>Decoders (" + decoders.length + ")</h2>" +
+    "<table><tr><th>name</th><th>regex</th></tr>" +
+    (decoders.length ? decoders.map((d) =>
+      "<tr><td class='mono'>" + esc(d.name) + "</td><td class='mono'>" + esc(d.regex) + "</td></tr>").join("")
+      : "<tr><td colspan='2' class='empty'>no decoders</td></tr>") +
+    "</table>";
+}
+
+async function pageSca(view) {
+  setActiveNav("sca");
+  const rows = await api("/api/v1/sca");
+  view.innerHTML = "<h1>Policies / SCA</h1>" +
+    (rows.length
+      ? "<table><tr><th>agent</th><th>policy</th><th>score</th><th>checks</th><th>last run</th></tr>" +
+        rows.map((r) => {
+          const pct = r.checks ? Math.round((r.passed / r.checks) * 100) : 0;
+          return "<tr class='clickable' onclick=\"location.hash='#/sca/" + encodeURIComponent(r.agent_id) + "'\">" +
+            "<td class='mono'>" + esc(r.agent_id.slice(0, 13)) + "…</td>" +
+            "<td>" + esc(r.policy_id) + "</td>" +
+            "<td>" + (pct >= 90 ? "<span class='ok'>" : pct >= 60 ? "<span class='warn'>" : "<span class='err'>") +
+              pct + "%</span></td>" +
+            "<td>" + r.passed + " / " + r.checks + "</td>" +
+            "<td>" + ago(r.last_ts_ms) + "</td></tr>";
+        }).join("") + "</table>"
+      : "<div class='empty'>No SCA results yet.</div>");
+}
+
+async function pageScaDetail(view, id) {
+  setActiveNav("sca");
+  const rows = await api("/api/v1/sca/" + encodeURIComponent(id));
+  view.innerHTML = "<h1>SCA — " + esc(id) + " <a class='dim' style='font-size:12px' href='#/sca'>← policies</a></h1>" +
+    (rows.length
+      ? "<table><tr><th>policy</th><th>check</th><th>result</th><th>exit</th><th>output</th></tr>" +
+        rows.map((s) =>
+          "<tr><td>" + esc(s.policy_id) + "</td><td class='mono'>" + esc(s.check_id) + "</td>" +
+          "<td>" + (s.passed ? "<span class='ok'>pass</span>" : "<span class='err'>fail</span>") + "</td>" +
+          "<td>" + s.exit_code + "</td>" +
+          "<td class='mono' style='max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' title='" +
+            esc(s.output || s.error || "") + "'>" + esc((s.output || s.error || "").slice(0, 200)) + "</td></tr>"
+        ).join("") + "</table>"
+      : "<div class='empty'>no SCA results for this agent</div>");
+}
+
+async function pageAR(view) {
+  setActiveNav("ar");
+  const [agents, log] = await Promise.all([
+    api("/api/v1/agents"),
+    api("/api/v1/active_response/log?limit=50"),
+  ]);
+  const can = isAdmin();
+  view.innerHTML =
+    "<h1>Active Response</h1>" +
+    (can
+      ? "<div class='filters'>" +
+          "<label>agent <select id='ar-agent'>" +
+            agents.map((a) => "<option value='" + esc(a.agent_id) + "'>" + esc(a.agent_id.slice(0, 13)) + "… " + esc(a.hostname || "") + "</option>").join("") +
+          "</select></label>" +
+          "<label>script <input id='ar-script' placeholder='block-ip' value='block-ip'></label>" +
+          "<label>arg <input id='ar-arg' placeholder='1.2.3.4'></label>" +
+          "<button id='ar-go' class='danger'>Send request</button>" +
+          "<span class='dim' style='font-size:12px;align-self:center'>server audits every request; the agent's allowlist decides what runs</span>" +
+        "</div>"
+      : "<p class='dim'>read-only role — active response disabled</p>") +
+    "<h2>Request log</h2>" +
+    (log.length
+      ? "<table><tr><th>time</th><th>agent</th><th>script</th><th>args</th><th>status</th><th>exit</th><th>reason</th></tr>" +
+        log.map((r) =>
+          "<tr><td class='mono'>" + esc(fmtTime(r.ts_ms)) + "</td>" +
+          "<td class='mono'>" + esc(r.agent_id.slice(0, 13)) + "…</td>" +
+          "<td class='mono'>" + esc(r.script) + "</td>" +
+          "<td class='mono'>" + esc(r.args) + "</td>" +
+          "<td>" + esc(r.status) + "</td>" +
+          "<td>" + (r.exit_code == null ? "—" : r.exit_code) + "</td>" +
+          "<td class='dim'>" + esc(r.reason || "") + "</td></tr>"
+        ).join("") + "</table>"
+      : "<div class='empty'>no active response requests yet</div>");
+  if (can && $("#ar-go")) {
+    $("#ar-go").onclick = async () => {
+      const agent = $("#ar-agent").value;
+      const script = $("#ar-script").value.trim();
+      const arg = $("#ar-arg").value.trim();
+      if (!agent || !script) return alert("agent and script required");
+      try {
+        const res = await api("/api/v1/active_response", {
+          method: "POST",
+          body: { agent_id: agent, script, args: arg ? [arg] : [] },
+        });
+        alert("request " + res.request_id + " → " + res.status);
+        loadView();
+      } catch (e) { alert(e.message); }
+    };
+  }
+}
+
+async function pageSettings(view) {
+  setActiveNav("settings");
+  const [health, stats] = await Promise.all([
+    api("/api/v1/health"),
+    api("/api/v1/stats"),
+  ]);
+  let keysHtml = "";
+  if (isAdmin()) {
+    const keys = await api("/api/v1/enrollment_keys").catch(() => []);
+    keysHtml =
+      "<h2>Enrollment keys</h2>" +
+      "<div class='filters'>" +
+        "<label>uses <input id='k-uses' type='number' min='1' max='1000' value='1' size='5'></label>" +
+        "<button id='k-new' class='primary'>Mint key</button>" +
+        "<span class='dim' style='font-size:12px;align-self:center'>equivalent: sentinel-server new-key --uses N</span>" +
+      "</div>" +
+      (keys.length
+        ? "<table><tr><th>key</th><th>uses left</th><th>created</th><th></th></tr>" +
+          keys.map((k) =>
+            "<tr><td class='mono' style='max-width:340px;overflow:hidden;text-overflow:ellipsis'>" + esc(k.key) + "</td>" +
+            "<td>" + k.uses_remaining + "</td>" +
+            "<td class='mono'>" + esc(fmtTime(k.created_ms)) + "</td>" +
+            "<td><button class='danger' data-revoke='" + esc(k.key) + "'>revoke</button></td></tr>"
+          ).join("") + "</table>"
+        : "<div class='empty'>no enrollment keys</div>");
+  } else {
+    keysHtml = "<h2>Enrollment keys</h2><p class='dim'>read-only role — key management requires admin</p>";
+  }
+
+  view.innerHTML =
+    "<h1>Settings</h1>" +
+    "<div class='cards'>" +
+      card(health.ok ? "ok" : "degraded", "health") +
+      card(stats.agents, "agents") +
+      card(stats.alerts, "alerts") +
+      card(stats.events, "events") +
+    "</div>" +
+    "<h2>Authentication</h2>" +
+    (state.me && state.me.auth_enabled
+      ? "<p>Signed in as <b>" + esc(state.me.username) + "</b> (" + esc(state.me.role) + "). " +
+        "<button id='s-logout'>Log out</button></p>"
+      : "<p class='warn'>Authentication is DISABLED. To enable: run <code class='mono'>sentinel-server hash-password</code>, " +
+        "put the argon2id hashes into <code>[auth]</code> in the config, restart, then log in.</p>") +
+    "<h2>Feeds</h2>" +
+    "<p class='dim'>CVE matching uses debsecan feeds stored server-side. Refresh with " +
+    "<code class='mono'>sentinel-server refresh-feeds</code> (or the CLI equivalent); NVD scores enrich matches when a key is configured.</p>" +
+    keysHtml;
+
+  if (isAdmin()) {
+    const nb = $("#k-new");
+    if (nb) nb.onclick = async () => {
+      try {
+        const res = await api("/api/v1/enrollment_keys", {
+          method: "POST",
+          body: { uses: parseInt($("#k-uses").value, 10) || 1 },
+        });
+        prompt("New enrollment key (shown once):", res.key);
+        loadView();
+      } catch (e) { alert(e.message); }
+    };
+    $$("[data-revoke]").forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm("Revoke key " + b.dataset.revoke.slice(0, 12) + "…?")) return;
+        try {
+          await api("/api/v1/enrollment_keys/" + encodeURIComponent(b.dataset.revoke), { method: "DELETE" });
+          loadView();
+        } catch (e) { alert(e.message); }
+      };
+    });
+  }
+  const so = $("#s-logout");
+  if (so) so.onclick = logout;
+}
+
+/* ---------------------------------------------------------------- boot */
+
+async function boot() {
+  try {
+    state.me = await api("/api/v1/auth/me");
+  } catch {
+    state.me = { authenticated: false, auth_enabled: false };
+  }
+  if (state.me.auth_enabled && !state.me.authenticated) {
+    showLogin();
+    renderUserChip();
+    renderAuthBanner();
+    return;
+  }
+  hideLogin();
+  renderUserChip();
+  renderAuthBanner();
+  connectWS();
+  loadView();
+}
+
+boot();

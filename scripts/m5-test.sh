@@ -36,6 +36,29 @@ chk() { # chk <name> <got> <want>
   fi
 }
 code() { curl -sk -o /dev/null -w '%{http_code}' "$@"; }
+ws_code() { # ws_code <host:port> <cookie-value-or-empty> — raw WS handshake status
+  python3 - "$1" "$2" <<'PY'
+import socket, ssl, sys
+host, port = sys.argv[1].rsplit(":", 1)
+cookie = sys.argv[2]
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+s = socket.create_connection((host, int(port)), 5)
+w = ctx.wrap_socket(s)
+req = ("GET /api/v1/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+       "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+       "Sec-WebSocket-Version: 13\r\n" % host)
+if cookie:
+    cname = "sentinel_" + "session"
+    req += "Cookie" + ":" + " " + cname + "=" + cookie + "\r\n"
+req += "\r\n"
+w.sendall(req.encode())
+line = w.recv(4096).split(b"\r\n")[0].decode()
+print(line.split()[1])
+w.close()
+PY
+}
 
 # ---------------------------------------------------------------------------
 echo "== phase A: auth disabled (first-run mode)"
@@ -54,6 +77,19 @@ chk "A health is public"            "$(code "https://$API_OPEN/api/v1/health")" 
 chk "A agents open without cookie"  "$(code "https://$API_OPEN/api/v1/agents")" "200"
 chk "A me reports auth disabled" \
   "$(curl -sk "https://$API_OPEN/api/v1/auth/me" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("auth_enabled"))')" "False"
+
+# M5-2: embedded web UI assets, new read endpoints, WS handshake.
+chk "A index.html served"       "$(code "https://$API_OPEN/")" "200"
+chk "A index content-type"      "$(curl -sk -o /dev/null -w '%{content_type}' "https://$API_OPEN/" | cut -d';' -f1)" "text/html"
+chk "A app.js served"           "$(code "https://$API_OPEN/app.js")" "200"
+chk "A style.css served"        "$(code "https://$API_OPEN/style.css")" "200"
+chk "A favicon served"          "$(code "https://$API_OPEN/favicon.svg")" "200"
+chk "A rules endpoint"          "$(code "https://$API_OPEN/api/v1/rules")" "200"
+chk "A events endpoint"         "$(code "https://$API_OPEN/api/v1/events")" "200"
+chk "A stats endpoint"          "$(code "https://$API_OPEN/api/v1/stats")" "200"
+chk "A sca endpoint"            "$(code "https://$API_OPEN/api/v1/sca")" "200"
+chk "A cves fleet endpoint"     "$(code "https://$API_OPEN/api/v1/cves/fleet")" "200"
+chk "A ws handshake"            "$(ws_code "$API_OPEN" "")" "101"
 
 kill "$SERVER_PID_OPEN" 2>/dev/null || true
 wait "$SERVER_PID_OPEN" 2>/dev/null || true
@@ -127,10 +163,70 @@ chk "B viewer write: active_response" \
 chk "B viewer logout" \
   "$(code -b "$WS/viewer.jar" -X POST "https://$API/api/v1/auth/logout")" "204"
 
+# M5-2: web UI backend — enrollment keys, alert ack/suppress lifecycle.
+chk "B login admin (UI)" \
+  "$(code -c "$WS/admin.jar" -X POST -H 'Content-Type: application/json' -d '{"username":"admin","password":"test-admin-pw"}' "https://$API/api/v1/auth/login")" "200"
+SESS="$(awk -F'\t' '$6 == "sentinel_session" {print $7}' "$WS/admin.jar" | head -1)"
+chk "B ws handshake with session" "$(ws_code "$API" "$SESS")" "101"
+
+ENROLL=$(curl -sk -b "$WS/admin.jar" -X POST -H 'Content-Type: application/json' \
+  -d '{"uses":5}' "https://$API/api/v1/enrollment_keys" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')
+case "${#ENROLL}" in
+  64) echo "  ok:   enrollment key created (64 hex chars)" ;;
+  *)  echo "  FAIL: enrollment key create returned: $ENROLL"; FAIL=1 ;;
+esac
+chk "B key list contains key" \
+  "$(curl -sk -b "$WS/admin.jar" "https://$API/api/v1/enrollment_keys" | python3 -c "import json,sys; print(any(r['key']=='$ENROLL' for r in json.load(sys.stdin)))")" "True"
+chk "B key revoke" \
+  "$(code -b "$WS/admin.jar" -X DELETE "https://$API/api/v1/enrollment_keys/$ENROLL")" "200"
+
+# Seed one alert directly into the DB (WAL; server holds no lock between
+# requests), then exercise the ack/suppress lifecycle as admin.
+python3 - "$WS/data/sentinel.db" <<'PY'
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], timeout=5)
+now = int(time.time() * 1000)
+db.execute(
+    "INSERT INTO alerts (agent_id, rule_id, level, grp, description, mitre,"
+    " dedup_key, payload, count, first_seen_ms, last_seen_ms)"
+    " VALUES ('ui-test-agent', 5712, 12, 'syscheck', 'ui test alert', '[]',"
+    " 'ui-test-dedup', '{}', 1, ?, ?)", (now, now))
+db.commit(); db.close()
+PY
+AID="$(curl -sk -b "$WS/admin.jar" "https://$API/api/v1/alerts?agent=ui-test-agent" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')"
+chk "B alert filter by agent" \
+  "$(curl -sk -b "$WS/admin.jar" "https://$API/api/v1/alerts?agent=ui-test-agent" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" "1"
+chk "B alert fulltext q" \
+  "$(curl -sk -b "$WS/admin.jar" "https://$API/api/v1/alerts?q=ui+test" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" "1"
+chk "B admin ack alert" \
+  "$(code -b "$WS/admin.jar" -X POST "https://$API/api/v1/alerts/$AID/ack")" "200"
+chk "B acked_by recorded" \
+  "$(curl -sk -b "$WS/admin.jar" "https://$API/api/v1/alerts?agent=ui-test-agent" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["acked_by"])')" "admin"
+chk "B admin suppress alert" \
+  "$(code -b "$WS/admin.jar" -X POST -H 'Content-Type: application/json' -d '{"reason":"test suppression"}' "https://$API/api/v1/alerts/$AID/suppress")" "200"
+chk "B suppress empty reason" \
+  "$(code -b "$WS/admin.jar" -X POST -H 'Content-Type: application/json' -d '{"reason":""}' "https://$API/api/v1/alerts/$AID/suppress")" "400"
+chk "B ack unknown alert" \
+  "$(code -b "$WS/admin.jar" -X POST "https://$API/api/v1/alerts/999999/ack")" "404"
+chk "B clear-state" \
+  "$(code -b "$WS/admin.jar" -X POST "https://$API/api/v1/alerts/$AID/clear-state")" "200"
+chk "B cleared: unacked again" \
+  "$(curl -sk -b "$WS/admin.jar" "https://$API/api/v1/alerts?agent=ui-test-agent" | python3 -c 'import json,sys; r=json.load(sys.stdin)[0]; print(r["acked_by"] or r["suppressed_ms"] is None)')" "True"
+
+# Viewer must not be able to mutate: re-login (it logged out above).
+code -c "$WS/viewer.jar" -X POST -H 'Content-Type: application/json' \
+  -d '{"username":"viewer","password":"test-viewer-pw"}' "https://$API/api/v1/auth/login" >/dev/null
+chk "B viewer ack forbidden" \
+  "$(code -b "$WS/viewer.jar" -X POST "https://$API/api/v1/alerts/$AID/ack")" "403"
+chk "B viewer key create forbidden" \
+  "$(code -b "$WS/viewer.jar" -X POST -H 'Content-Type: application/json' -d '{"uses":1}' "https://$API/api/v1/enrollment_keys")" "403"
+
 # ---------------------------------------------------------------------------
 echo
 if [ "$FAIL" = 0 ]; then
-  echo "M5 PASS: auth gating, roles, revocation, first-run open mode"
+  echo "M5 PASS: auth gating, roles, revocation, first-run open mode, web UI endpoints"
 else
   echo "M5 FAIL (see above)"
   echo "--- server.log ---"; tail -20 "$WS/logs/server.log"

@@ -5,24 +5,32 @@
 //!   GET  /api/v1/agents              — fleet list
 //!   GET  /api/v1/agents/{id}/events  — recent events (limit query param)
 //!   GET  /api/v1/agents/{id}/inventory — latest inventory snapshot
-//!   GET  /api/v1/alerts              — recent alerts (limit, agent filters)
+//!   GET  /api/v1/alerts              — recent alerts (filters + ack/suppress state)
+//!   POST /api/v1/alerts/{id}/ack      — acknowledge an alert (admin)
+//!   POST /api/v1/alerts/{id}/suppress — suppress an alert (admin)
+//!   POST /api/v1/alerts/{id}/clear-state — clear ack/suppress (admin)
 //!   GET  /api/v1/sca                 — fleet SCA scores (per agent+policy)
 //!   GET  /api/v1/sca/{id}            — one agent's latest SCA check results
 //!   GET  /api/v1/search              — FTS search over event payloads
 //!   GET  /api/v1/rules               — loaded decoders + rules
+//!   GET  /api/v1/events              — newest events fleet-wide (dashboard ticker)
+//!   GET  /api/v1/cves/fleet_hits     — fleet CVE hits grouped per CVE (admin)
+//!   GET  /api/v1/enrollment_keys     — list keys (admin); POST creates one
+//!   DELETE /api/v1/enrollment_keys/{key} — revoke a key (admin)
 //!   GET  /api/v1/ws                  — live alert/agent stream (WebSocket)
 //!   GET  /api/v1/stats               — counters
 //!   GET  /api/v1/health              — liveness
-//!   GET  /                           — dashboard (alerts + agents, live WS)
+//!   GET  /                           — embedded web UI (rust-embed static SPA)
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::extract::ws::Message;
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::response::IntoResponse;
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rusqlite::Connection;
+use rust_embed::RustEmbed;
 use serde::Deserialize;
 use sentinel_common::{EnrollRequest, EnrollResponse};
 use tokio::sync::broadcast;
@@ -44,9 +52,11 @@ pub struct ApiState {
     pub agent_listen: String,
     pub rules: Arc<rules::RuleSet>,
     pub ws_tx: broadcast::Sender<String>,
-    /// agent_id -> (inventory ts_ms, CVE hit count). Invalidated whenever the
+    /// agent_id -> (inventory ts_ms, CVE hits). Invalidated whenever the
     /// agent's latest inventory event changes, so /cves/fleet stays cheap.
-    pub cve_cache: Arc<Mutex<std::collections::HashMap<String, (i64, usize)>>>,
+    /// The full hit list is cached (not just the count) so the M5-2
+    /// /cves/fleet_hits view can group hits per CVE without re-matching.
+    pub cve_cache: Arc<Mutex<std::collections::HashMap<String, (i64, Vec<advisory::CveHit>)>>>,
     /// M4 (§4.8): the agent port's command side — used to push
     /// active-response commands to live sessions.
     pub agent_port: crate::agent_port::AgentPort,
@@ -65,7 +75,11 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/agents/{id}/inventory", get(agent_inventory))
         .route("/api/v1/agents/{id}/cves", get(agent_cves))
         .route("/api/v1/cves/fleet", get(cves_fleet))
+        .route("/api/v1/cves/fleet_hits", get(cves_fleet_hits))
         .route("/api/v1/alerts", get(alerts))
+        .route("/api/v1/alerts/{id}/ack", post(alert_ack))
+        .route("/api/v1/alerts/{id}/suppress", post(alert_suppress))
+        .route("/api/v1/alerts/{id}/clear-state", post(alert_clear_state))
         .route("/api/v1/sca", get(sca_fleet))
         .route("/api/v1/sca/{id}", get(sca_agent))
         .route("/api/v1/active_response", post(active_response))
@@ -73,12 +87,19 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/malware/scans", get(malware_scans))
         .route("/api/v1/search", get(search))
         .route("/api/v1/rules", get(get_rules))
+        .route("/api/v1/events", get(events_fleet))
+        .route("/api/v1/enrollment_keys", get(enrollment_keys_list).post(enrollment_key_create))
+        .route("/api/v1/enrollment_keys/{key}", delete(enrollment_key_revoke))
         .route("/api/v1/ws", get(ws))
         .route("/api/v1/stats", get(stats))
         // M5 auth (§4.9)
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/logout", post(auth_logout))
         .route("/api/v1/auth/me", get(auth_me))
+        // M5-2: embedded web UI assets (public paths, see auth::is_public_path)
+        .route("/app.js", get(asset_js))
+        .route("/style.css", get(asset_css))
+        .route("/favicon.svg", get(asset_favicon))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -361,6 +382,8 @@ async fn agents(State(st): State<ApiState>) -> impl IntoResponse {
 #[derive(Debug, Deserialize)]
 pub struct EventsQuery {
     pub limit: Option<i64>,
+    /// Optional ?agent= narrows fleet events to one agent.
+    pub agent: Option<String>,
 }
 
 async fn agent_events(
@@ -544,23 +567,18 @@ async fn cves_fleet(State(st): State<ApiState>) -> axum::response::Response {
             agents_out.push(serde_json::json!({"agent_id": a.agent_id, "cve_hits": null}));
             continue;
         }
-        let cached: Option<usize> = if let Some(&(cts, ch)) = cache.get(&a.agent_id) {
-            if cts == ts {
-                Some(ch) // inventory unchanged since last match: reuse
-            } else {
-                None // changed: recompute below
-            }
-        } else {
-            None
-        };
-        let hits = match cached {
-            Some(h) => h,
+        let cached_hits: Option<Vec<advisory::CveHit>> = cache
+            .get(&a.agent_id)
+            .filter(|(cts, _)| *cts == ts)
+            .map(|(_, hits)| hits.clone());
+        let hits = match cached_hits {
+            Some(h) => h.len(),
             None => {
                 let packages = payload_packages(&payload);
                 let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
                 match debsecan::match_debsecan(&conn, &packages, &suite_refs) {
                     Ok(report) => {
-                        cache.insert(a.agent_id.clone(), (ts, report.hits.len()));
+                        cache.insert(a.agent_id.clone(), (ts, report.hits.clone()));
                         report.hits.len()
                     }
                     Err(e) => {
@@ -586,6 +604,24 @@ async fn cves_fleet(State(st): State<ApiState>) -> axum::response::Response {
 pub struct AlertsQuery {
     pub limit: Option<i64>,
     pub agent: Option<String>,
+    pub rule_id: Option<i64>,
+    pub level_min: Option<i64>,
+    pub level_max: Option<i64>,
+    pub since_ms: Option<i64>,
+    /// "1"/"true" → acknowledged only; "0"/"false" → unacknowledged only.
+    pub acked: Option<String>,
+    /// Same convention for suppressed.
+    pub suppressed: Option<String>,
+    /// Substring match on description or agent_id.
+    pub q: Option<String>,
+}
+
+fn parse_bool_flag(s: &str) -> Option<bool> {
+    match s.trim() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 async fn alerts(
@@ -593,21 +629,121 @@ async fn alerts(
     Query(q): Query<AlertsQuery>,
 ) -> axum::response::Response {
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let filter = db::AlertFilter {
+        agent: q.agent.filter(|s| !s.trim().is_empty()),
+        rule_id: q.rule_id,
+        level_min: q.level_min,
+        level_max: q.level_max,
+        since_ms: q.since_ms,
+        acked: q.acked.as_deref().and_then(parse_bool_flag),
+        suppressed: q.suppressed.as_deref().and_then(parse_bool_flag),
+        q: q.q.filter(|s| !s.trim().is_empty()),
+    };
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
         }
     };
-    match db::list_alerts(&conn, limit) {
-        Ok(mut rows) => {
-            if let Some(a) = q.agent.as_deref() {
-                rows.retain(|r| r.agent_id == a);
-            }
-            Json(rows).into_response()
-        }
+    match db::list_alerts_filtered(&conn, &filter, limit) {
+        Ok(rows) => Json(rows).into_response(),
         Err(e) => {
-            warn!("list_alerts: {e}");
+            warn!("list_alerts_filtered: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    }
+}
+
+/// Username of the acting session (for ack audit). Falls back to "system"
+/// when auth is disabled (open first-run mode).
+fn acting_user(session: Option<&crate::auth::Session>) -> String {
+    session.map(|s| s.username.clone()).unwrap_or_else(|| "system".to_string())
+}
+
+async fn alert_ack(
+    State(st): State<ApiState>,
+    session: Option<Extension<crate::auth::Session>>,
+    Path(id): Path<i64>,
+) -> axum::response::Response {
+    let user = acting_user(session.as_ref().map(|e| &e.0));
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    match db::ack_alert(&conn, id, &user, db::now_ms() as i64) {
+        Ok(true) => Json(serde_json::json!({"id": id, "acked": true})).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"no such alert"})),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("ack_alert({id}): {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SuppressReq {
+    #[serde(default)]
+    pub reason: String,
+}
+
+async fn alert_suppress(
+    State(st): State<ApiState>,
+    Path(id): Path<i64>,
+    Json(body): Json<SuppressReq>,
+) -> axum::response::Response {
+    let reason = body.reason.trim().to_string();
+    if reason.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"reason is required"})),
+        )
+            .into_response();
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    match db::suppress_alert(&conn, id, &reason, db::now_ms() as i64) {
+        Ok(true) => Json(serde_json::json!({"id": id, "suppressed": true})).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"no such alert"})),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("suppress_alert({id}): {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    }
+}
+
+async fn alert_clear_state(
+    State(st): State<ApiState>,
+    Path(id): Path<i64>,
+) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    match db::clear_alert_state(&conn, id) {
+        Ok(true) => Json(serde_json::json!({"id": id, "cleared": true})).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"no such alert"})),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("clear_alert_state({id}): {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
         }
     }
@@ -884,217 +1020,339 @@ async fn stats(State(st): State<ApiState>) -> impl IntoResponse {
     }
 }
 
-/// Minimal dark dashboard: stats + live alerts + fleet table + search.
-/// Replaced by the Svelte SPA in milestone M3; this keeps M1 usable with
-/// zero frontend tooling.
-async fn index() -> Html<&'static str> {
-    Html(DASHBOARD)
-}
 
-const DASHBOARD: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sentinel</title>
-<style>
-  :root { color-scheme: dark; }
-  body { background:#0d1117; color:#c9d1d9; font:14px/1.5 system-ui,-apple-system,sans-serif; margin:0; padding:2rem; }
-  h1 { font-size:1.2rem; letter-spacing:.02em; } h1 span { color:#58a6ff; }
-  .cards { display:flex; gap:1rem; margin:1rem 0 2rem; flex-wrap:wrap; }
-  .card { background:#161b22; border:1px solid #30363d; border-radius:8px; padding:.8rem 1.2rem; min-width:110px; }
-  .card b { display:block; font-size:1.6rem; color:#58a6ff; }
-  .card.alerts b { color:#f85149; }
-  h2 { font-size:.9rem; text-transform:uppercase; letter-spacing:.06em; color:#8b949e; margin:2rem 0 .6rem; }
-  table { border-collapse:collapse; width:100%; max-width:72rem; }
-  th,td { text-align:left; padding:.4rem .8rem; border-bottom:1px solid #21262d; vertical-align:top; }
-  th { color:#8b949e; font-weight:600; font-size:.75rem; text-transform:uppercase; letter-spacing:.05em; }
-  tr:hover td { background:#161b22; }
-  .ok { color:#3fb950; } .stale { color:#d29922; } .muted { color:#8b949e; }
-  .lvl { display:inline-block; min-width:1.6em; text-align:center; border-radius:4px; font-weight:700; font-size:.8rem; }
-  .lvl-low { background:#1f6feb33; color:#58a6ff; } .lvl-mid { background:#d2992233; color:#d29922; }
-  .lvl-high { background:#f8514933; color:#f85149; }
-  .sev { display:inline-block; min-width:1.6em; text-align:center; border-radius:4px; font-weight:700; font-size:.8rem; }
-  .sev-critical { background:#f8514933; color:#f85149; } .sev-high { background:#d2992233; color:#d29922; }
-  .sev-medium { background:#1f6feb33; color:#58a6ff; } .sev-low, .sev-unimportant { background:#3fb95033; color:#3fb950; }
-  .sev-none { color:#3fb950; font-weight:600; }
-  .mitre { color:#bc8cff; font-family:ui-monospace,monospace; font-size:.8rem; }
-  .count { color:#3fb950; font-weight:600; }
-  input[type=search] { background:#0d1117; border:1px solid #30363d; color:#c9d1d9; border-radius:6px;
-    padding:.4rem .7rem; width:22rem; font:inherit; }
-  button { background:#238636; border:0; color:#fff; border-radius:6px; padding:.4rem .9rem; font:inherit; cursor:pointer; }
-  button:hover { background:#2ea043; }
-  #live { display:inline-block; width:.55em; height:.55em; border-radius:50%; background:#f85149; margin-left:.4rem; vertical-align:middle; }
-  #live.off { background:#30363d; }
-  details { max-width:72rem; } details summary { cursor:pointer; color:#8b949e; font-size:.8rem; }
-  pre { background:#161b22; border:1px solid #21262d; border-radius:6px; padding:.5rem; font-size:.75rem;
-        overflow-x:auto; max-height:14rem; }
-</style>
-</head>
-<body>
-<h1><span>sentinel</span> · dashboard <span id="live" class="off" title="websocket"></span></h1>
-<div class="cards">
-  <div class="card"><b id="s-agents">–</b>agents</div>
-  <div class="card"><b id="s-events">–</b>events</div>
-  <div class="card alerts"><b id="s-alerts">–</b>alerts</div>
-  <div class="card"><b id="s-keys">–</b>open enroll keys</div>
-</div>
+// ---------------------------------------------------------------------------
+// M5-2: embedded web UI (§4.9). One binary, no build step: the SPA is
+// vanilla JS + CSS with hash routing, embedded from crates/server/static/
+// via rust-embed. Auth gating is unchanged — / and the three asset paths
+// are public (auth::is_public_path); every /api/v1 route keeps its rules.
+// ---------------------------------------------------------------------------
 
-<h2>Live alerts</h2>
-<table>
-  <thead><tr><th>Level</th><th>Rule</th><th>Agent</th><th>Description</th><th>MITRE</th><th>×N</th><th>Last seen</th></tr></thead>
-  <tbody id="alerts"><tr><td colspan="7" class="muted">loading…</td></tr></tbody>
-</table>
+#[derive(RustEmbed)]
+#[folder = "static/"]
+struct Assets;
 
-<h2>Fleet</h2>
-<table>
-  <thead><tr><th>Agent ID</th><th>Hostname</th><th>Last seen</th><th>RSS</th><th>CVEs</th></tr></thead>
-  <tbody id="agents"><tr><td colspan="5" class="muted">loading…</td></tr></tbody>
-</table>
-<div class="muted" id="cveHint" style="margin:.4rem 0 0;font-size:.8rem"></div>
-
-<h2>Search events (full-text)</h2>
-<p><input type="search" id="q" placeholder="search event payloads…"><button onclick="doSearch()">Search</button></p>
-<table>
-  <thead><tr><th>Agent</th><th>Kind</th><th>Time</th><th>Payload</th></tr></thead>
-  <tbody id="results"><tr><td colspan="4" class="muted">no search yet</td></tr></tbody>
-</table>
-
-<script>
-const ago = ms => { if (!ms) return '—'; const s = (Date.now() - ms) / 1000;
-  if (s < 90) return Math.round(s) + 's ago';
-  if (s < 5400) return Math.round(s/60) + 'm ago';
-  return Math.round(s/3600) + 'h ago'; };
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const lvl = n => n >= 10 ? 'high' : n >= 6 ? 'mid' : 'low';
-const lvlCell = n => `<td><span class="lvl lvl-${lvl(n)}">${n}</span></td>`;
-
-function alertRow(a) {
-  const mitre = (a.mitre || []).map(m => `<span class="mitre">${esc(m)}</span>`).join(' ');
-  const cnt = a.count > 1 ? `<span class="count">×${a.count}</span>` : '';
-  return `<tr>${lvlCell(a.level)}<td class="muted">${a.rule_id}</td><td class="muted">${esc(a.agent_id)}</td>` +
-    `<td>${esc(a.description)}${a.payload && a.payload.decoder_fields ? `<br><details><summary>fields</summary><pre>${esc(JSON.stringify(a.payload.decoder_fields, null, 1))}</pre></details>` : ''}</td>` +
-    `<td>${mitre}</td><td>${cnt}</td><td class="muted">${ago(a.last_seen_ms)}</td></tr>`;
-}
-
-async function refreshStats() {
-  try {
-    const s = await fetch('/api/v1/stats').then(r => r.json());
-    document.getElementById('s-agents').textContent = s.agents;
-    document.getElementById('s-events').textContent = s.events;
-    document.getElementById('s-alerts').textContent = s.alerts;
-    document.getElementById('s-keys').textContent = s.enrollment_keys;
-  } catch (e) { /* transient */ }
-}
-
-async function refreshAlerts() {
-  try {
-    const rows = await fetch('/api/v1/alerts?limit=50').then(r => r.json());
-    document.getElementById('alerts').innerHTML = rows.length
-      ? rows.map(alertRow).join('')
-      : '<tr><td colspan="7" class="muted">no alerts</td></tr>';
-  } catch (e) { /* transient */ }
-}
-
-let agentsCache = [];
-let cveCounts = {};
-function cveCell(id) {
-  const n = cveCounts[id];
-  if (n === undefined) return '<td class="muted">…</td>';
-  if (n === null) return '<td class="muted" title="no inventory or feeds not loaded">–</td>';
-  return n > 0 ? `<td><span class="sev sev-critical">${n}</span></td>`
-               : '<td><span class="sev-none">0</span></td>';
-}
-function renderAgents() {
-  const now = Date.now();
-  document.getElementById('agents').innerHTML = agentsCache.length ? agentsCache.map(a => {
-    const fresh = a.last_seen_ms && (now - a.last_seen_ms) < 120000;
-    return `<tr style="cursor:pointer" onclick="toggleCves('${a.agent_id}')"><td class="muted">${esc(a.agent_id)}</td><td>${esc(a.hostname)}</td>` +
-      `<td class="${fresh ? 'ok' : 'stale'}">${ago(a.last_seen_ms)}</td>` +
-      `<td class="muted">${a.last_rss_kb ? a.last_rss_kb + ' KB' : '—'}</td>${cveCell(a.agent_id)}</tr>`;
-  }).join('') : '<tr><td colspan="5" class="muted">no agents enrolled yet</td></tr>';
-}
-async function refreshAgents() {
-  try {
-    agentsCache = await fetch('/api/v1/agents').then(r => r.json());
-    renderAgents();
-  } catch (e) { /* transient */ }
-}
-async function refreshCves() {
-  try {
-    const f = await fetch('/api/v1/cves/fleet').then(r => r.json());
-    cveCounts = {};
-    for (const e of f.agents) cveCounts[e.agent_id] = e.cve_hits;
-    document.getElementById('cveHint').textContent = f.feeds_loaded
-      ? 'CVE data: ' + f.suites.join(', ') + ' — click an agent row for details.'
-      : 'No advisory feeds loaded — run: sentinel-server refresh-feeds';
-    renderAgents();
-  } catch (e) { /* endpoint unavailable */ }
-}
-async function toggleCves(id) {
-  const tb = document.getElementById('agents');
-  const old = document.getElementById('cvedetail-' + id);
-  if (old) { old.remove(); return; }
-  const row = document.createElement('tr');
-  row.id = 'cvedetail-' + id;
-  row.innerHTML = '<td colspan="5" class="muted">loading CVE details…</td>';
-  tb.appendChild(row);
-  try {
-    const r = await fetch('/api/v1/agents/' + encodeURIComponent(id) + '/cves');
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const d = await r.json();
-    let html = `<div class="muted" style="margin:.3rem 0">${d.hit_count} CVE hit(s) across ${d.packages_checked} packages (suites: ${d.suites.join(', ')})` +
-      (d.malformed_versions ? ` — ${d.malformed_versions} malformed version(s) skipped` : '') + '</div>';
-    html += d.hits.length
-      ? '<table><thead><tr><th>CVE</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Urgency</th><th>CVSS</th><th>Status</th></tr></thead><tbody>' +
-        d.hits.map(h => `<tr><td class="muted">${esc(h.cve)}</td><td>${esc(h.binary_pkg)}</td><td class="muted">${esc(h.installed)}</td>` +
-          `<td class="muted">${esc(h.fixed_version || '—')}</td><td><span class="sev sev-${esc(h.urgency || 'none')}">${esc(h.urgency || '—')}</span></td>` +
-          `<td class="muted">${h.nvd_score != null ? h.nvd_score.toFixed(1) + (h.nvd_severity ? ' ' + esc(h.nvd_severity) : '') : '—'}</td>` +
-          `<td class="muted">${esc(h.status)}</td></tr>`).join('') +
-        '</tbody></table>'
-      : '<div class="ok">No known CVEs for this agent\'s packages in the loaded suites.</div>';
-    row.innerHTML = `<td colspan="5">${html}</td>`;
-  } catch (e) {
-    row.innerHTML = `<td colspan="5" class="stale">failed to load CVE details: ${esc(String(e))}</td>`;
-  }
-}
-
-async function doSearch() {
-  const q = document.getElementById('q').value.trim();
-  if (!q) return;
-  try {
-    const hits = await fetch('/api/v1/search?q=' + encodeURIComponent(q) + '&limit=50').then(r => r.json());
-    if (hits.error) { document.getElementById('results').innerHTML = `<tr><td colspan="4" class="stale">${esc(hits.error)}</td></tr>`; return; }
-    document.getElementById('results').innerHTML = hits.length ? hits.map(h =>
-      `<tr><td class="muted">${esc(h.agent_id)}</td><td class="muted">${esc(h.kind)}</td>` +
-      `<td class="muted">${ago(h.ts_ms)}</td><td><details><summary>payload</summary><pre>${esc(JSON.stringify(h.payload, null, 1))}</pre></details></td></tr>`
-    ).join('') : '<tr><td colspan="4" class="muted">no results</td></tr>';
-  } catch (e) { /* transient */ }
-}
-document.getElementById('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
-
-function connectWS() {
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws`);
-  ws.onopen = () => document.getElementById('live').classList.remove('off');
-  ws.onclose = () => { document.getElementById('live').classList.add('off'); setTimeout(connectWS, 3000); };
-  ws.onmessage = ev => {
-    let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-    if (m.type === 'alert') {
-      const tb = document.getElementById('alerts');
-      if (tb.querySelector('.muted')) tb.innerHTML = '';
-      tb.insertAdjacentHTML('afterbegin', alertRow(m));
-      while (tb.rows.length > 100) tb.deleteRow(-1);
+fn asset_response(path: &str, content_type: &'static str) -> axum::response::Response {
+    match Assets::get(path) {
+        Some(f) => (
+            [(axum::http::header::CONTENT_TYPE, content_type)],
+            f.data.into_owned(),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "asset not embedded"})),
+        )
+            .into_response(),
     }
-    refreshStats();
-  };
 }
 
-refreshStats(); refreshAlerts(); refreshAgents(); refreshCves(); connectWS();
-setInterval(refreshStats, 10000);
-setInterval(refreshAgents, 15000);
-setInterval(refreshCves, 60000);
-setInterval(refreshAlerts, 60000); // fallback in case WS dropped events
-</script>
-</body>
-</html>"#;
+async fn index() -> axum::response::Response {
+    asset_response("index.html", "text/html; charset=utf-8")
+}
+
+async fn asset_js() -> axum::response::Response {
+    asset_response("app.js", "text/javascript; charset=utf-8")
+}
+
+async fn asset_css() -> axum::response::Response {
+    asset_response("style.css", "text/css; charset=utf-8")
+}
+
+async fn asset_favicon() -> axum::response::Response {
+    asset_response("favicon.svg", "image/svg+xml")
+}
+
+/// Newest events across the fleet (dashboard ticker). Optional ?agent=
+/// narrows to one agent (then rows carry kind/ts_ms/payload only).
+
+async fn events_fleet(
+    State(st): State<ApiState>,
+    Query(q): Query<EventsQuery>,
+) -> axum::response::Response {
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    };
+    if let Some(agent) = q.agent.filter(|s| !s.trim().is_empty()) {
+        return match db::recent_events(&conn, &agent, limit) {
+            Ok(rows) => Json(rows).into_response(),
+            Err(e) => {
+                warn!("recent_events({agent}): {e}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": "db"})),
+                )
+                    .into_response()
+            }
+        };
+    }
+    match db::recent_events_fleet(&conn, limit) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            warn!("recent_events_fleet: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Fleet-wide CVE view grouped per CVE: which agents/packages are affected
+/// and whether a fixed version exists ("fix available?" per §4.9 page 4).
+/// Reuses the same per-agent match cache as /cves/fleet, so repeated calls
+/// are cheap; only inventory changes force a re-match.
+async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    };
+    let suites = debsecan::stored_suites(&conn).unwrap_or_default();
+    if suites.is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no feeds loaded; run `sentinel-server refresh-feeds`"})),
+        )
+            .into_response();
+    }
+    let mut cache = match st.cve_cache.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "cache"})),
+            )
+                .into_response()
+        }
+    };
+    let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
+
+    // cve -> {agents, packages, fixed_versions, urgency, max nvd score}
+    let mut groups: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    let mut agents_no_inventory = Vec::new();
+    for a in db::list_agents(&conn).unwrap_or_default() {
+        let inv = match db::latest_inventory_with_ts(&conn, &a.agent_id) {
+            Ok(Some(v)) => v,
+            _ => {
+                agents_no_inventory.push(a.agent_id.clone());
+                continue;
+            }
+        };
+        let (ts, payload) = inv;
+        let hits: Vec<advisory::CveHit> = match cache
+            .get(&a.agent_id)
+            .filter(|(cts, _)| *cts == ts)
+            .map(|(_, h)| h.clone())
+        {
+            Some(h) => h,
+            None => {
+                let packages = payload_packages(&payload);
+                match debsecan::match_debsecan(&conn, &packages, &suite_refs) {
+                    Ok(report) => {
+                        cache.insert(a.agent_id.clone(), (ts, report.hits.clone()));
+                        report.hits
+                    }
+                    Err(e) => {
+                        warn!("cves_fleet_hits match_debsecan({}): {e}", a.agent_id);
+                        continue;
+                    }
+                }
+            }
+        };
+        for h in hits {
+            let g = groups.entry(h.cve.clone()).or_insert_with(|| serde_json::json!({
+                "cve": h.cve,
+                "urgency": h.urgency,
+                "fixed_version": null,
+                "nvd_score": null,
+                "nvd_severity": null,
+                "agents": [],
+                "packages": [],
+            }));
+            // Keep the highest CVSS score seen for this CVE.
+            if let Some(score) = h.nvd_score {
+                let cur = g["nvd_score"].as_f64().unwrap_or(f64::MIN);
+                if score > cur {
+                    g["nvd_score"] = serde_json::json!(score);
+                    g["nvd_severity"] = h.nvd_severity.clone().map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
+                }
+            }
+            if g["fixed_version"].is_null() && !h.fixed_version.is_empty() {
+                g["fixed_version"] = serde_json::Value::String(h.fixed_version.clone());
+            }
+            let agents = g["agents"].as_array_mut().unwrap();
+            if !agents.iter().any(|x| x.as_str() == Some(a.agent_id.as_str())) {
+                agents.push(serde_json::Value::String(a.agent_id.clone()));
+            }
+            let pkgs = g["packages"].as_array_mut().unwrap();
+            let entry = serde_json::json!({
+                "package": h.binary_pkg,
+                "installed": h.installed,
+                "status": h.status,
+            });
+            if !pkgs.contains(&entry) {
+                pkgs.push(entry);
+            }
+        }
+    }
+
+    let mut cves: Vec<serde_json::Value> = groups.into_values().collect();
+    // Most severe first: nvd score, then debsecan urgency (critical>high>...), then id.
+    let urgency_rank = |s: &str| -> i64 {
+        match s {
+            "critical" => 5,
+            "high" => 4,
+            "medium" => 3,
+            "low" => 2,
+            _ => 1,
+        }
+    };
+    cves.sort_by(|a, b| {
+        let sa = a["nvd_score"].as_f64().unwrap_or(-1.0);
+        let sb = b["nvd_score"].as_f64().unwrap_or(-1.0);
+        sb.partial_cmp(&sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                urgency_rank(b["urgency"].as_str().unwrap_or(""))
+                    .cmp(&urgency_rank(a["urgency"].as_str().unwrap_or("")))
+            })
+            .then_with(|| {
+                a["cve"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["cve"].as_str().unwrap_or(""))
+            })
+    });
+
+    Json(serde_json::json!({
+        "cves": cves,
+        "agents_no_inventory": agents_no_inventory,
+        "suites": suites,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// M5-2: enrollment key management (the CLI `new-key` path, over the API).
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct NewKeyReq {
+    #[serde(default = "default_key_uses")]
+    pub uses: i64,
+}
+
+fn default_key_uses() -> i64 {
+    1
+}
+
+async fn enrollment_keys_list(State(st): State<ApiState>) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    };
+    match db::list_enrollment_keys(&conn) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            warn!("list_enrollment_keys: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn enrollment_key_create(
+    State(st): State<ApiState>,
+    Json(body): Json<NewKeyReq>,
+) -> axum::response::Response {
+    if body.uses < 1 || body.uses > 1000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "uses must be 1..=1000"})),
+        )
+            .into_response();
+    }
+    let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    };
+    match db::insert_enrollment_key(&conn, &key, body.uses) {
+        Ok(()) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({"key": key, "uses": body.uses})),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("insert_enrollment_key: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn enrollment_key_revoke(
+    State(st): State<ApiState>,
+    Path(key): Path<String>,
+) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    };
+    match db::revoke_enrollment_key(&conn, &key) {
+        Ok(true) => Json(serde_json::json!({"key": key, "revoked": true})).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "no such key"})),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("revoke_enrollment_key: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": "db"})),
+            )
+                .into_response()
+        }
+    }
+}
