@@ -50,6 +50,9 @@ pub struct ApiState {
     /// M4 (§4.8): the agent port's command side — used to push
     /// active-response commands to live sessions.
     pub agent_port: crate::agent_port::AgentPort,
+    /// M5 (§4.9): auth config — when any password hash is set, every
+    /// /api/v1 route except health/auth/enroll/static requires a session.
+    pub auth: crate::config::AuthConfig,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -72,7 +75,171 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/rules", get(get_rules))
         .route("/api/v1/ws", get(ws))
         .route("/api/v1/stats", get(stats))
+        // M5 auth (§4.9)
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/logout", post(auth_logout))
+        .route("/api/v1/auth/me", get(auth_me))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ))
         .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// M5 auth (§4.9): session-cookie middleware + login/logout/me endpoints.
+// ---------------------------------------------------------------------------
+
+/// Gate in front of every route. With no password hashes configured the API
+/// stays open (first-run / localhost mode) and this is a pass-through.
+async fn require_auth(
+    State(st): State<ApiState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !st.auth.enabled() || crate::auth::is_public_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let token = crate::auth::cookie_value(req.headers(), crate::auth::SESSION_COOKIE);
+    let session = token.and_then(|t| {
+        let conn = st.db.lock().ok()?;
+        db::session_lookup(&conn, &crate::auth::token_hash(&t), db::now_ms())
+            .ok()
+            .flatten()
+    });
+    let (username, _created) = match session {
+        Some(s) => s,
+        None => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "not authenticated" })),
+            )
+                .into_response()
+        }
+    };
+    let role = crate::auth::role_for(&username, &st.auth);
+    // Viewer is read-only: GET/HEAD only.
+    if role == "viewer" {
+        let m = req.method();
+        if m != axum::http::Method::GET && m != axum::http::Method::HEAD {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "read-only role" })),
+            )
+                .into_response();
+        }
+    }
+    let mut req = req;
+    req.extensions_mut().insert(crate::auth::Session {
+        username,
+        role,
+    });
+    next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+/// POST /api/v1/auth/login — verify credentials, mint a session cookie.
+/// Uniform 401 on bad username/password (no user enumeration).
+async fn auth_login(State(st): State<ApiState>, Json(req): Json<LoginReq>) -> axum::response::Response {
+    let phc = match req.username.trim() {
+        "admin" => st.auth.admin_password_hash.as_deref(),
+        "viewer" => st.auth.viewer_password_hash.as_deref(),
+        _ => None,
+    };
+    let ok = match phc {
+        Some(h) => crate::auth::verify_password(&req.password, h),
+        None => false,
+    };
+    if !ok {
+        warn!("failed login attempt for user '{}'", req.username.trim());
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid credentials" })),
+        )
+            .into_response();
+    }
+    let token = crate::auth::new_token();
+    let ttl = st.auth.session_hours.saturating_mul(3600);
+    let res = {
+        let mut conn = match st.db.lock() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("db lock poisoned: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "internal error" })),
+                )
+                    .into_response();
+            }
+        };
+        db::create_session(&mut conn, &crate::auth::token_hash(&token), req.username.trim(), db::now_ms(), ttl)
+    };
+    if let Err(e) = res {
+        warn!("session create failed: {e:#}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "internal error" })),
+        )
+            .into_response();
+    }
+    info!("login ok: {}", req.username.trim());
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::SET_COOKIE,
+            crate::auth::session_cookie(&token, ttl as i64),
+        )],
+        Json(serde_json::json!({
+            "username": req.username.trim(),
+            "role": crate::auth::role_for(req.username.trim(), &st.auth),
+        })),
+    )
+        .into_response()
+}
+
+/// POST /api/v1/auth/logout — revoke the presented session.
+async fn auth_logout(State(st): State<ApiState>, headers: axum::http::HeaderMap) -> axum::response::Response {
+    if let Some(t) = crate::auth::cookie_value(&headers, crate::auth::SESSION_COOKIE) {
+        if let Ok(mut conn) = st.db.lock() {
+            if let Err(e) = db::revoke_session(&mut conn, &crate::auth::token_hash(&t)) {
+                warn!("session revoke failed: {e:#}");
+            }
+        }
+    }
+    (
+        StatusCode::NO_CONTENT,
+        [(axum::http::header::SET_COOKIE, crate::auth::expired_cookie())],
+    )
+        .into_response()
+}
+
+/// GET /api/v1/auth/me — public bootstrap for the SPA: tells it whether a
+/// valid session exists and whether auth is configured at all.
+async fn auth_me(State(st): State<ApiState>, headers: axum::http::HeaderMap) -> axum::response::Response {
+    let mut body = serde_json::json!({
+        "authenticated": false,
+        "auth_enabled": st.auth.enabled(),
+    });
+    if let Some(t) = crate::auth::cookie_value(&headers, crate::auth::SESSION_COOKIE) {
+        if let Ok(conn) = st.db.lock() {
+            if let Ok(Some((username, _))) =
+                db::session_lookup(&conn, &crate::auth::token_hash(&t), db::now_ms())
+            {
+                body = serde_json::json!({
+                    "authenticated": true,
+                    "auth_enabled": st.auth.enabled(),
+                    "username": username,
+                    "role": crate::auth::role_for(&username, &st.auth),
+                });
+            }
+        }
+    }
+    Json(body).into_response()
 }
 
 async fn health() -> Json<serde_json::Value> {

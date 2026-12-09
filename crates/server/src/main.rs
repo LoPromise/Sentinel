@@ -7,6 +7,7 @@ mod agent_port;
 mod advisory;
 mod anomaly;
 mod api;
+mod auth;
 mod certs;
 mod config;
 mod db;
@@ -157,6 +158,10 @@ enum Cmd {
         #[arg(long = "suite")]
         suites: Vec<String>,
     },
+    /// Hash a password (argon2id) and print the PHC string for the config's
+    /// [auth] section. Reads the password from a TTY prompt, or from stdin
+    /// when piped (`printf '%s' "$pw" | sentinel-server hash-password`).
+    HashPassword,
 }
 
 #[tokio::main]
@@ -175,7 +180,26 @@ async fn main() -> Result<()> {
         Cmd::Cves { config, data_dir, agent_id, dpkg_status, suites } => {
             cves_cmd(config, data_dir, agent_id, dpkg_status, suites)
         }
+        Cmd::HashPassword => hash_password_cmd(),
     }
+}
+
+/// M5 auth (§4.9): print an argon2id PHC hash for the config's [auth]
+/// section. TTY => hidden prompt; piped => read one line from stdin.
+fn hash_password_cmd() -> Result<()> {
+    use std::io::{IsTerminal, Read};
+    let pw = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Password: ")?.trim_end_matches('\n').to_string()
+    } else {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf.trim_end_matches(['\n', '\r']).to_string()
+    };
+    if pw.is_empty() {
+        bail!("empty password — refusing to hash");
+    }
+    println!("{}", auth::hash_password(&pw)?);
+    Ok(())
 }
 
 fn load_config(
@@ -366,6 +390,7 @@ async fn run(
         ws_tx: ws_tx.clone(),
         cve_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         agent_port: api_port,
+        auth: cfg.auth.clone(),
     });
     info!("API + dashboard: https://{api_addr}");
 

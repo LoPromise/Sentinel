@@ -139,6 +139,13 @@ CREATE TABLE IF NOT EXISTS active_response_log (
     completed_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_ar_agent ON active_response_log(agent_id, ts_ms DESC);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    username   TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_ms);
 ";
 
 /// One queued event row (payload already serialized to JSON text).
@@ -753,6 +760,51 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// M5 auth: sessions (PLAN.md §4.9). Tokens are opaque random strings; only
+// their sha256 hex is stored, so a DB leak does not hand out sessions.
+// ---------------------------------------------------------------------------
+
+/// Create a session row. `token_hash` must be the sha256-hex of the token.
+pub fn create_session(
+    conn: &Connection,
+    token_hash: &str,
+    username: &str,
+    now: u64,
+    ttl_secs: u64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (token_hash, username, created_ms, expires_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![token_hash, username, now as i64, (now + ttl_secs) as i64],
+    )?;
+    Ok(())
+}
+
+/// Look up a session; `Ok(Some((username, created_ms)))` when valid.
+/// Expired rows are pruned as a side effect (cheap: indexed).
+pub fn session_lookup(conn: &Connection, token_hash: &str, now: u64) -> Result<Option<(String, i64)>> {
+    conn.execute(
+        "DELETE FROM sessions WHERE expires_ms <= ?1",
+        rusqlite::params![now as i64],
+    )?;
+    let row = conn
+        .query_row(
+            "SELECT username, created_ms FROM sessions
+             WHERE token_hash = ?1 AND expires_ms > ?2",
+            rusqlite::params![token_hash, now as i64],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .ok();
+    Ok(row)
+}
+
+/// Delete one session (logout).
+pub fn revoke_session(conn: &Connection, token_hash: &str) -> Result<()> {
+    conn.execute("DELETE FROM sessions WHERE token_hash = ?1", rusqlite::params![token_hash])?;
+    Ok(())
 }
 
 /// Read one `anomaly_state` row's JSON payload (M4).

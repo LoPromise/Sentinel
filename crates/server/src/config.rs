@@ -20,6 +20,39 @@ pub struct ServerConfig {
     pub server_names: Vec<String>,
     /// M4 anomaly-detection knobs (EWMA/z-score baselines, burst detectors).
     pub anomaly: AnomalyConfig,
+    /// M5 auth (§4.9): argon2id hashes + session cookies.
+    pub auth: AuthConfig,
+}
+
+/// M5 auth (PLAN.md §4.9): single admin + optional read-only viewer.
+/// Passwords are argon2id PHC strings produced by
+/// `sentinel-server hash-password` (reads stdin, prints the hash).
+/// No hashes configured => auth disabled (the UI shows a warning banner;
+/// acceptable for first run / single-user localhost, not for a real host).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuthConfig {
+    pub admin_password_hash: Option<String>,
+    pub viewer_password_hash: Option<String>,
+    /// Session lifetime in hours.
+    pub session_hours: u64,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            admin_password_hash: None,
+            viewer_password_hash: None,
+            session_hours: 12,
+        }
+    }
+}
+
+impl AuthConfig {
+    /// True when at least one user is configured; false => the API is open.
+    pub fn enabled(&self) -> bool {
+        self.admin_password_hash.is_some() || self.viewer_password_hash.is_some()
+    }
 }
 
 impl Default for ServerConfig {
@@ -30,6 +63,7 @@ impl Default for ServerConfig {
             api_listen: "0.0.0.0:9443".to_string(),
             server_names: vec!["localhost".to_string()],
             anomaly: AnomalyConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }
