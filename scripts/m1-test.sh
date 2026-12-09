@@ -88,6 +88,8 @@ FAIL=0
 chk() { if [ "$2" = "$3" ]; then echo "  ok: $1 = $2"; else echo "  FAIL: $1 = $2 (want $3)"; FAIL=1; fi; }
 
 # --- alerts: 5701 x2 distinct (one deduped count=2), 5703, 5702, 4101 ---
+# TOTAL excludes inventory_drift (rules 8101-8107): host-environment noise
+# from the agent's process/package inventory (M4 AR rules), out of M1 scope.
 ALERTS_JSON="$(curl -sk "https://$API/api/v1/alerts?limit=100")"
 read -r N5701 DEDUPED N5703 N5702 N4101 TOTAL <<<"$(echo "$ALERTS_JSON" | python3 -c '
 import json, sys
@@ -96,7 +98,8 @@ by = {}
 for r in rows: by.setdefault(r["rule_id"], []).append(r)
 c5701 = len(by.get(5701, []))
 deduped = sum(1 for r in by.get(5701, []) if r["count"] >= 2)
-print(c5701, deduped, len(by.get(5703, [])), len(by.get(5702, [])), len(by.get(4101, [])), len(rows))
+print(c5701, deduped, len(by.get(5703, [])), len(by.get(5702, [])), len(by.get(4101, [])),
+      sum(1 for r in rows if r.get("group") != "inventory_drift"))
 ')"
 chk "alert rows rule 5701" "$N5701" "2"
 chk "5701 rows with count>=2 (dedup)" "$DEDUPED" "1"
