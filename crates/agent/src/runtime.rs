@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ScaPolicy, ServerMsg};
+use sentinel_common::{AgentMsg, ArCommand, Event, PROTOCOL_VERSION, ScaPolicy, ServerMsg};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -232,6 +232,23 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
         });
     }
 
+    // M4 active response (§4.8): allowlist + rate-limit gate live for the
+    // whole process (cooldowns survive reconnects); each request is audited
+    // locally (NDJSON) and reported back as an "active_response" event.
+    let ar_allowlist = Arc::new(crate::ar::load_allowlist(cfg.ar_allowlist_path.as_deref()));
+    let ar_gate = Arc::new(tokio::sync::Mutex::new(crate::ar::ArGate::new(
+        cfg.ar_max_per_hour,
+    )));
+    let ar_tx = event_tx.clone();
+    let ar_audit_path = cfg
+        .ar_audit_path
+        .clone()
+        .unwrap_or_else(|| "active_response.log".to_string());
+    let ar_allow = cfg.allow_active_response;
+    if ar_allow {
+        info!("active response ENABLED (allowlist-gated, audited)");
+    }
+
     // Log tailers.
     let fim_tx = event_tx.clone();
     collect::spawn_log_tailers(
@@ -318,6 +335,43 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
                         }
                     }
                     Err(e) => warn!("bad sca policy payload: {e}"),
+                }
+            }
+            Ok(ServerMsg::Command { name, args }) if name == "ar" => {
+                // §4.8: the server can only reference allowlist entry names;
+                // the full gate chain runs agent-side and is audited twice.
+                match serde_json::from_value::<ArCommand>(args) {
+                    Ok(cmd) => {
+                        info!(
+                            request_id = %cmd.request_id,
+                            script = %cmd.script,
+                            "active response requested"
+                        );
+                        let allowlist = Arc::clone(&ar_allowlist);
+                        let gate = Arc::clone(&ar_gate);
+                        let tx = ar_tx.clone();
+                        let agent_id = cfg.agent_id.clone();
+                        let audit_path = std::path::PathBuf::from(&ar_audit_path);
+                        tokio::spawn(async move {
+                            // tokio Mutex: guard is Send across the exec await,
+                            // and concurrent requests serialize (no cooldown race).
+                            let mut g = gate.lock().await;
+                            let audit =
+                                crate::ar::handle(&cmd, ar_allow, &mut g, &allowlist, &audit_path)
+                                    .await;
+                            drop(g);
+                            let ev = Event {
+                                agent_id,
+                                kind: "active_response".to_string(),
+                                ts_ms: now_ms(),
+                                payload: serde_json::to_value(&audit).unwrap_or_default(),
+                            };
+                            if tx.send(ev).await.is_err() {
+                                warn!("ar audit report lost: session gone");
+                            }
+                        });
+                    }
+                    Err(e) => warn!("bad ar command payload: {e}"),
                 }
             }
             Ok(ServerMsg::Command { name, .. }) => {

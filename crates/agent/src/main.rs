@@ -2,6 +2,7 @@
 //!
 //! `enroll` trades a one-time enrollment key for a client certificate;
 //! `run` maintains the mTLS NDJSON session (heartbeat + events).
+mod ar;
 mod collect;
 mod config;
 mod enroll;

@@ -148,6 +148,43 @@ pub struct ScaReport {
     pub results: Vec<ScaResult>,
 }
 
+/// M4 active response (PLAN §4.8) — server -> agent command payload for
+/// `ServerMsg::Command { name: "ar" }`. `script` is the NAME of an
+/// agent-local allowlist entry — never a path, never a shell string.
+/// `args` is a fixed argv array validated against the entry's shape and
+/// exec'd without any shell interpretation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArCommand {
+    pub request_id: String,
+    pub script: String,
+    pub args: Vec<String>,
+    /// Alert that triggered this request, if any.
+    #[serde(default)]
+    pub alert_id: Option<i64>,
+}
+
+/// Agent -> server audit record (Event.payload of kind "active_response").
+/// Also appended verbatim as NDJSON to the agent-local audit log (§4.8
+/// requires the audit trail on BOTH sides).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveResponseAudit {
+    pub request_id: String,
+    pub script: String,
+    /// Full argv that was (or would have been) exec'd: program + fixed
+    /// prefix args + validated args + fixed suffix args.
+    pub argv: Vec<String>,
+    /// executed | rejected | timeout | error
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub output: String,
+    /// Rejection reason (disabled / not-allowlisted / bad-args / cooldown / cap).
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub ts_ms: u64,
+}
+
 /// Enrollment response: issued identity material (client cert + key) for mTLS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnrollResponse {

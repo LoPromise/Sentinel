@@ -49,6 +49,21 @@ pub struct AgentConfig {
     pub collect_ports: bool,
     /// Include the process list in the inventory.
     pub collect_processes: bool,
+    /// M4 active response (§4.8): OFF by default. Enabling is a deliberate
+    /// admin act; even when on, only allowlisted entries can ever run.
+    pub allow_active_response: bool,
+    /// Global cap of active-response executions per agent per hour.
+    /// 0 = fail-closed (reject everything), matching the security posture.
+    pub ar_max_per_hour: u32,
+    /// Optional allowlist file (TOML with [[entry]] tables). Absent/unreadable
+    /// = built-in block-ip/unblock-ip templates. The file replaces the
+    /// built-ins entirely when it loads — it is authoritative.
+    #[serde(default)]
+    pub ar_allowlist_path: Option<String>,
+    /// Local NDJSON audit log for active-response requests/executions.
+    /// Default: "active_response.log" in the working directory.
+    #[serde(default)]
+    pub ar_audit_path: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -72,6 +87,10 @@ impl Default for AgentConfig {
             collect_packages: true,
             collect_ports: true,
             collect_processes: true,
+            allow_active_response: false,
+            ar_max_per_hour: 10,
+            ar_allowlist_path: None,
+            ar_audit_path: None,
         }
     }
 }

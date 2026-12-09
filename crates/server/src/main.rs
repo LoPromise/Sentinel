@@ -313,6 +313,9 @@ async fn run(
     let agent_listener = TcpListener::bind(&cfg.agent_listen)
         .await
         .with_context(|| format!("binding agent port {}", cfg.agent_listen))?;
+    // M4 (§4.8): shared registry of live agent sessions — the API pushes
+    // active-response commands through it (see api::ApiState.agent_port).
+    let ar_senders = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let port = agent_port::AgentPort {
         tls: Arc::new(agent_tls),
         db: Arc::clone(&db),
@@ -322,7 +325,9 @@ async fn run(
         anomaly: Arc::clone(&anomaly_engine),
         sca_policies: Arc::clone(&policies),
         ws_tx: ws_tx.clone(),
+        ar_senders: Arc::clone(&ar_senders),
     };
+    let api_port = port.clone();
     tokio::spawn(port.run(agent_listener));
     info!("agent port: {}", cfg.agent_listen);
 
@@ -360,6 +365,7 @@ async fn run(
         rules: Arc::clone(&rules),
         ws_tx: ws_tx.clone(),
         cve_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        agent_port: api_port,
     });
     info!("API + dashboard: https://{api_addr}");
 

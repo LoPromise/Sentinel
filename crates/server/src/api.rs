@@ -47,6 +47,9 @@ pub struct ApiState {
     /// agent_id -> (inventory ts_ms, CVE hit count). Invalidated whenever the
     /// agent's latest inventory event changes, so /cves/fleet stays cheap.
     pub cve_cache: Arc<Mutex<std::collections::HashMap<String, (i64, usize)>>>,
+    /// M4 (§4.8): the agent port's command side — used to push
+    /// active-response commands to live sessions.
+    pub agent_port: crate::agent_port::AgentPort,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -62,6 +65,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/alerts", get(alerts))
         .route("/api/v1/sca", get(sca_fleet))
         .route("/api/v1/sca/{id}", get(sca_agent))
+        .route("/api/v1/active_response", post(active_response))
+        .route("/api/v1/active_response/log", get(active_response_log))
         .route("/api/v1/malware/scans", get(malware_scans))
         .route("/api/v1/search", get(search))
         .route("/api/v1/rules", get(get_rules))
@@ -473,6 +478,107 @@ async fn sca_agent(
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("sca_details: {e}");
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    }
+}
+
+/// M4 (§4.8): request an active response on one agent. The server only ever
+/// references an agent-local allowlist entry by NAME — the agent's own gates
+/// (allowlist, cooldown, hourly cap, argv validation) decide what runs.
+/// The request is audited server-side even when the agent is unreachable.
+#[derive(Debug, Deserialize)]
+pub struct ActiveResponseRequest {
+    pub agent_id: String,
+    pub script: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub alert_id: Option<i64>,
+}
+
+async fn active_response(
+    State(st): State<ApiState>,
+    Json(req): Json<ActiveResponseRequest>,
+) -> axum::response::Response {
+    let request_id = Uuid::new_v4().to_string();
+    let ts_ms = sentinel_common::now_ms().max(0) as i64;
+    let args_json = serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".into());
+
+    // 1. Audit the request FIRST (§4.8: every request is stored server-side,
+    //    even when delivery fails).
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    if let Err(e) = conn.execute(
+        "INSERT INTO active_response_log(request_id, agent_id, script, args, alert_id, status, ts_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'requested', ?6)",
+        rusqlite::params![request_id, req.agent_id, req.script, args_json, req.alert_id, ts_ms],
+    ) {
+        warn!("active_response_log insert failed: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response();
+    }
+    drop(conn);
+
+    // 2. Deliver to the live session (never queued — §4.8).
+    let delivered = st.agent_port.send_command(
+        &req.agent_id,
+        sentinel_common::ServerMsg::Command {
+            name: "ar".into(),
+            args: serde_json::to_value(sentinel_common::ArCommand {
+                request_id: request_id.clone(),
+                script: req.script.clone(),
+                args: req.args.clone(),
+                alert_id: req.alert_id,
+            })
+            .unwrap_or(serde_json::Value::Null),
+        },
+    );
+
+    // 3. Record undeliverable requests as 'no_agent' (terminal status).
+    if !delivered {
+        if let Ok(c) = st.db.lock() {
+            let _ = c.execute(
+                "UPDATE active_response_log SET status = 'no_agent' WHERE request_id = ?1",
+                rusqlite::params![request_id],
+            );
+        }
+        warn!(agent = %req.agent_id, script = %req.script, "active response not delivered (agent offline?)");
+    }
+
+    let status = if delivered { "requested" } else { "no_agent" };
+    (
+        if delivered { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
+        Json(serde_json::json!({"request_id": request_id, "status": status, "delivered": delivered})),
+    )
+        .into_response()
+}
+
+/// M4 (§4.8): the active-response audit trail, newest first.
+#[derive(Debug, Deserialize)]
+pub struct ActiveResponseLogQuery {
+    pub limit: Option<i64>,
+    pub agent: Option<String>,
+}
+
+async fn active_response_log(
+    State(st): State<ApiState>,
+    Query(q): Query<ActiveResponseLogQuery>,
+) -> axum::response::Response {
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+        }
+    };
+    match db::ar_log(&conn, q.agent.as_deref(), limit) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => {
+            warn!("ar_log: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
         }
     }

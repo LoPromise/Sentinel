@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::Connection;
-use sentinel_common::{AgentMsg, Event, PROTOCOL_VERSION, ScaPolicy, ScaReport, ServerMsg};
+use sentinel_common::{
+    ActiveResponseAudit, AgentMsg, Event, PROTOCOL_VERSION, ScaPolicy, ScaReport, ServerMsg,
+};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,6 +41,10 @@ pub struct AgentPort {
     pub sca_policies: Arc<Vec<ScaPolicy>>,
     /// Live alert/agent broadcasts for the dashboard WebSocket.
     pub ws_tx: tokio::sync::broadcast::Sender<String>,
+    /// M4 (§4.8): live agent sessions, for pushing active-response commands.
+    /// Inserted after HelloAck, removed on disconnect. The API and the port
+    /// share the same Arc, so a command can reach any connected agent.
+    pub ar_senders: Arc<Mutex<HashMap<String, mpsc::Sender<ServerMsg>>>>,
 }
 
 /// Per-connection state for an in-flight file upload awaiting ScanComplete.
@@ -128,14 +134,34 @@ impl AgentPort {
         info!(agent = %agent_id, %cn, "agent connected");
         self.broadcast_agent(&agent_id, "connected");
 
+        // M4 (§4.8): registry entry + command forwarder. The writer moves
+        // into this task; everything server->agent from here on (SCA
+        // policies, scan verdicts, active-response commands) goes through
+        // cmd_tx, so the API can push to a live session at any time.
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<ServerMsg>(16);
+        let mut fw_writer = writer;
+        let fw_agent = agent_id.clone();
+        let fw = tokio::spawn(async move {
+            while let Some(msg) = cmd_rx.recv().await {
+                if send_msg(&mut fw_writer, &msg).await.is_err() {
+                    debug!(agent = %fw_agent, "command forwarder: agent gone");
+                    break;
+                }
+            }
+        });
+        self.ar_senders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(agent_id.clone(), cmd_tx.clone());
+
         // M4: push every SCA policy to the agent (runs on connect; the agent
         // re-runs per interval_secs). Policy content is trusted server-side.
         for pol in &*self.sca_policies {
             let args = serde_json::to_value(pol).unwrap_or(Value::Null);
-            if let Err(e) = send_msg(&mut writer, &ServerMsg::Command {
+            if let Err(e) = cmd_tx.try_send(ServerMsg::Command {
                 name: "sca".into(),
                 args,
-            }).await {
+            }) {
                 warn!(agent = %agent_id, policy = %pol.id, "sca policy push failed: {e}");
             }
         }
@@ -200,7 +226,7 @@ impl AgentPort {
                 }
                 Ok(AgentMsg::ScanComplete { scan_id }) => {
                     if let Some(up) = uploads.remove(&scan_id) {
-                        self.finish_scan(&agent_id, &mut writer, scan_id, up).await;
+                        self.finish_scan(&agent_id, &cmd_tx, scan_id, up).await;
                     }
                 }
                 Ok(other) => debug!(agent = %agent_id, "unexpected message: {other:?}"),
@@ -209,7 +235,25 @@ impl AgentPort {
         }
         info!(agent = %agent_id, "agent disconnected");
         self.broadcast_agent(&agent_id, "disconnected");
+        // M4 (§4.8): deregister and stop the command forwarder (it owns the
+        // writer half; dropping it closes the stream cleanly).
+        self.ar_senders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&agent_id);
+        fw.abort();
         Ok(())
+    }
+
+    /// M4 (§4.8): push a command (active response) to a live agent session.
+    /// Returns false when the agent is not connected or its queue is full —
+    /// callers record that as status 'no_agent' (requests are never queued).
+    pub fn send_command(&self, agent_id: &str, msg: ServerMsg) -> bool {
+        let senders = self.ar_senders.lock().unwrap_or_else(|e| e.into_inner());
+        match senders.get(agent_id) {
+            Some(tx) => tx.try_send(msg).is_ok(),
+            None => false,
+        }
     }
 
     fn broadcast_agent(&self, agent_id: &str, status: &str) {
@@ -247,13 +291,60 @@ impl AgentPort {
         }
     }
 
+    /// M4 (§4.8): store an active-response audit report and complete the
+    /// request row. Rejections additionally raise an alert — §4.8 requires
+    /// excess requests to be "rejected and alerted, not queued".
+    fn ingest_ar(&self, agent_id: &str, ev: &Event) {
+        let Ok(audit) = serde_json::from_value::<ActiveResponseAudit>(ev.payload.clone()) else {
+            warn!(agent = %agent_id, "malformed active_response audit dropped");
+            return;
+        };
+        let ts_ms = audit.ts_ms as i64;
+        if let Err(e) = self.db_tx.try_send(DbWrite::ArComplete {
+            request_id: audit.request_id.clone(),
+            status: audit.status.clone(),
+            exit_code: audit.exit_code.map(i64::from),
+            output: audit.output.clone(),
+            reason: audit.reason.clone().unwrap_or_default(),
+            completed_ms: ts_ms,
+            argv: serde_json::to_string(&audit.argv).unwrap_or_else(|_| "[]".into()),
+        }) {
+            warn!("active_response audit channel saturated: {e}");
+        }
+        if audit.status == "rejected" {
+            let alert = AlertIn {
+                agent_id: agent_id.to_string(),
+                rule_id: 9001, // reserved: 9001 = active-response rejection (§4.8)
+                level: 7,
+                group: "active_response".into(),
+                description: format!(
+                    "active response '{}' rejected by agent: {}",
+                    audit.script,
+                    audit.reason.as_deref().unwrap_or("?")
+                ),
+                mitre: "[]".into(),
+                dedup_key: format!("ar_rejected:{}", audit.request_id),
+                payload: serde_json::to_string(&audit).unwrap_or_else(|_| "{}".into()),
+                ts_ms,
+                window_ms: 3_600_000,
+            };
+            self.broadcast_alerts(&[alert.clone()]);
+            if let Err(e) = self.db_tx.try_send(DbWrite::Alerts { alerts: vec![alert] }) {
+                warn!("alert channel saturated or closed: {e}");
+            }
+        }
+    }
+
     fn push_events(&self, agent_id: String, events: Vec<Event>) {
         let now_ms = sentinel_common::now_ms().max(0) as u64;
 
-        // --- M4 SCA ingestion: store the latest result per check ---
+        // --- M4 SCA + active-response ingestion (before the rule engine:
+        //     these are control-plane payloads, never alert material) ---
         for ev in &events {
-            if ev.kind == "sca" {
-                self.ingest_sca(&agent_id, ev);
+            match ev.kind.as_str() {
+                "sca" => self.ingest_sca(&agent_id, ev),
+                "active_response" => self.ingest_ar(&agent_id, ev),
+                _ => {}
             }
         }
 
@@ -345,15 +436,14 @@ impl AgentPort {
     /// Reassemble-verify, hash, scan, and report one uploaded file (M3).
     /// Runs inline on this connection's task: homelab files are small and the
     /// YARA timeout caps worst-case work; this never blocks other agents.
-    async fn finish_scan<W>(
+    /// The verdict rides the connection's command channel (M4 forwarder).
+    async fn finish_scan(
         &self,
         agent_id: &str,
-        writer: &mut W,
+        cmd_tx: &mpsc::Sender<ServerMsg>,
         scan_id: String,
         up: Upload,
-    ) where
-        W: AsyncWriteExt + Unpin,
-    {
+    ) {
         let Upload { path, declared, buf } = up;
         let ts_ms = sentinel_common::now_ms() as i64;
 
@@ -361,11 +451,13 @@ impl AgentPort {
         if buf.len() as u64 != declared {
             let detail = format!("size mismatch: declared {declared}, received {}", buf.len());
             warn!(agent = %agent_id, scan_id = %scan_id, "{detail}");
-            let _ = send_msg(writer, &ServerMsg::ScanVerdict {
+            if let Err(e) = cmd_tx.try_send(ServerMsg::ScanVerdict {
                 scan_id: scan_id.clone(),
                 verdict: "error".into(),
                 detail,
-            }).await;
+            }) {
+                debug!(agent = %agent_id, scan_id = %scan_id, "verdict not delivered: {e}");
+            }
             let _ = self.db_tx.try_send(DbWrite::MalwareScan(MalwareScanIn {
                 agent_id: agent_id.to_string(),
                 scan_id,
@@ -389,11 +481,13 @@ impl AgentPort {
         };
         debug!(agent = %agent_id, scan_id = %scan_id, verdict, sha256 = %sha256, "scan complete");
 
-        let _ = send_msg(writer, &ServerMsg::ScanVerdict {
+        if let Err(e) = cmd_tx.try_send(ServerMsg::ScanVerdict {
             scan_id: scan_id.clone(),
             verdict: verdict.to_string(),
             detail: detail.clone(),
-        }).await;
+        }) {
+            debug!(agent = %agent_id, scan_id = %scan_id, "verdict not delivered: {e}");
+        }
 
         let hits_json = serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into());
         let _ = self.db_tx.try_send(DbWrite::MalwareScan(MalwareScanIn {

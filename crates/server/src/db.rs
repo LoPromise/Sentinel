@@ -121,6 +121,24 @@ CREATE TABLE IF NOT EXISTS sca_results (
     PRIMARY KEY (agent_id, policy_id, check_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sca_agent ON sca_results(agent_id, policy_id);
+-- M4 active response (§4.8): audit trail. One row per REQUEST (inserted
+-- by the API when the command is sent); the agent's execution report
+-- completes it (status/exit_code/output/reason).
+CREATE TABLE IF NOT EXISTS active_response_log (
+    request_id   TEXT PRIMARY KEY,
+    agent_id     TEXT NOT NULL,
+    script       TEXT NOT NULL,
+    args         TEXT NOT NULL DEFAULT '[]',
+    alert_id     INTEGER,
+    status       TEXT NOT NULL DEFAULT 'requested',
+    argv         TEXT NOT NULL DEFAULT '',
+    exit_code    INTEGER,
+    output       TEXT NOT NULL DEFAULT '',
+    reason       TEXT NOT NULL DEFAULT '',
+    ts_ms        INTEGER NOT NULL,
+    completed_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ar_agent ON active_response_log(agent_id, ts_ms DESC);
 ";
 
 /// One queued event row (payload already serialized to JSON text).
@@ -159,6 +177,18 @@ pub enum DbWrite {
     AnomalyPersist { rows: Vec<AnomalyRow> },
     /// SCA check results (M4): latest result per (agent, policy, check).
     ScaUpsert { rows: Vec<ScaResultRow> },
+    /// M4 (§4.8): the agent's execution report arrived — complete the row.
+    /// (The request row itself is inserted directly by the API handler.)
+    ArComplete {
+        request_id: String,
+        status: String,
+        exit_code: Option<i64>,
+        output: String,
+        reason: String,
+        completed_ms: i64,
+        /// JSON array of the argv the agent actually ran (empty on rejection).
+        argv: String,
+    },
 }
 
 /// One SCA check result on its way to the writer (M4).
@@ -267,6 +297,7 @@ pub fn spawn_writer(conn: Arc<Mutex<Connection>>, mut rx: mpsc::Receiver<DbWrite
                                 DbWrite::MalwareScan(_) => 1,
                                 DbWrite::AnomalyPersist { rows } => rows.len(),
                                 DbWrite::ScaUpsert { rows } => rows.len(),
+                                DbWrite::ArComplete { .. } => 1,
                             };
                             buf.push(m);
                             if rows_pending >= BATCH_ROWS {
@@ -417,6 +448,16 @@ fn flush(conn: &Arc<Mutex<Connection>>, buf: &mut Vec<DbWrite>, rows_pending: &m
                     ) {
                         warn!("sca_results upsert failed: {e}");
                     }
+                }
+            }
+            DbWrite::ArComplete { request_id, status, exit_code, output, reason, completed_ms, argv } => {
+                if let Err(e) = tx.execute(
+                    "UPDATE active_response_log
+                     SET status=?2, exit_code=?3, output=?4, reason=?5, completed_ms=?6, argv=?7
+                     WHERE request_id=?1",
+                    params![request_id, status, exit_code, output, reason, completed_ms, argv],
+                ) {
+                    warn!("active_response_log complete failed: {e}");
                 }
             }
         }
@@ -810,6 +851,54 @@ pub fn sca_details(conn: &Connection, agent_id: &str) -> Result<Vec<ScaDetailRow
                 output: r.get(4)?,
                 error: r.get(5)?,
                 ts_ms: r.get(6)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveResponseLogRow {
+    pub request_id: String,
+    pub agent_id: String,
+    pub script: String,
+    pub args: String,
+    pub alert_id: Option<i64>,
+    /// requested | executed | rejected | timeout | error | no_agent
+    pub status: String,
+    pub argv: String,
+    pub exit_code: Option<i64>,
+    pub output: String,
+    pub reason: String,
+    pub ts_ms: i64,
+    pub completed_ms: Option<i64>,
+}
+
+/// Active-response audit trail (§4.8), newest first. Optionally filtered
+/// to one agent.
+pub fn ar_log(conn: &Connection, agent_id: Option<&str>, limit: i64) -> Result<Vec<ActiveResponseLogRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT request_id, agent_id, script, args, alert_id, status, argv,
+                exit_code, output, reason, ts_ms, completed_ms
+         FROM active_response_log
+         WHERE (?1 IS NULL OR agent_id = ?1)
+         ORDER BY ts_ms DESC LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![agent_id, limit], |r| {
+            Ok(ActiveResponseLogRow {
+                request_id: r.get(0)?,
+                agent_id: r.get(1)?,
+                script: r.get(2)?,
+                args: r.get(3)?,
+                alert_id: r.get(4)?,
+                status: r.get(5)?,
+                argv: r.get(6)?,
+                exit_code: r.get(7)?,
+                output: r.get(8)?,
+                reason: r.get(9)?,
+                ts_ms: r.get(10)?,
+                completed_ms: r.get(11)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
