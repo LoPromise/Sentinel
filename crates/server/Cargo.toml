@@ -2,6 +2,8 @@
 name = "sentinel-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+description = "Sentinel security server: mTLS agent port, HTTPS API, embedded web UI"
 
 [[bin]]
 name = "sentinel-server"
@@ -41,3 +43,33 @@ yara-x = "1.25.0"
 # legacy rustls stack stays out of the dependency tree).
 rumqttc = { version = "0.25", default-features = false }
 serde_yaml = "0.9.34"
+
+# --- M5-4 packaging: Debian package (cargo deb --release) -----------------
+[package.metadata.deb]
+maintainer = "Sentinel <sentinel@localhost>"
+depends = "libc6, libgcc-s1"
+section = "security"
+priority = "optional"
+extended-description = """\
+Sentinel is a lightweight Wazuh replacement: a single-binary server \
+(mTLS agent port + HTTPS REST API + embedded web UI) and a low-memory \
+agent. First run installs default rules/policies/PKI into the data dir."""
+assets = [
+    ["target/release/sentinel-server", "usr/bin/sentinel-server", "755"],
+    ["../../packaging/systemd/sentinel-server.service", "usr/lib/systemd/system/sentinel-server.service", "644"],
+    ["../../packaging/etc/server.toml", "etc/sentinel/server.toml.example", "644"],
+    ["../../README.md", "usr/share/doc/sentinel-server/README", "644"],
+]
+maintainer-scripts = "../../packaging/debian-server"
+
+# --- M5-4 packaging: RPM package (cargo generate-rpm --release) -----------
+[package.metadata.generate-rpm]
+assets = [
+    { source = "../../target/release/sentinel-server", dest = "/usr/bin/sentinel-server", mode = "755" },
+    { source = "../../packaging/systemd/sentinel-server.service", dest = "/usr/lib/systemd/system/sentinel-server.service", mode = "644" },
+    { source = "../../packaging/etc/server.toml", dest = "/etc/sentinel/server.toml.example", mode = "644", config = true },
+]
+
+[package.metadata.generate-rpm.scripts]
+post = "../../packaging/rpm-server/post.sh"
+postun = "../../packaging/rpm-server/postun.sh"

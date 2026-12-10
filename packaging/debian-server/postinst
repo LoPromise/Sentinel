@@ -1,0 +1,38 @@
+#!/bin/sh
+# sentinel-server postinst: system user, data dir, first-run config.
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group sentinel >/dev/null 2>&1; then
+            addgroup --system sentinel
+        fi
+        if ! getent passwd sentinel >/dev/null 2>&1; then
+            adduser --system --ingroup sentinel --no-create-home \
+                --home /var/lib/sentinel --shell /usr/sbin/nologin sentinel
+        fi
+
+        mkdir -p /var/lib/sentinel /etc/sentinel
+        chown sentinel:sentinel /var/lib/sentinel
+        chmod 750 /var/lib/sentinel
+
+        # First-run config: never clobber an existing one (upgrade-safe).
+        if [ ! -e /etc/sentinel/server.toml ]; then
+            cp /etc/sentinel/server.toml.example /etc/sentinel/server.toml
+        fi
+        chown root:sentinel /etc/sentinel/server.toml
+        chmod 640 /etc/sentinel/server.toml
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            # enable only — starting is a deliberate admin act, because a
+            # fresh server without [auth] runs in OPEN first-run mode.
+            systemctl enable sentinel-server.service >/dev/null 2>&1 || true
+        fi
+        ;;
+
+    abort-upgrade|abort-install|abort-upgrade)
+        ;;
+esac
+
+exit 0

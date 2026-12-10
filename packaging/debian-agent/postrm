@@ -1,0 +1,12 @@
+#!/bin/sh
+# sentinel-agent postrm: keep /var/lib/sentinel (identity + audit log) on
+# purge; an admin removes it deliberately if the host is decommissioned.
+set -e
+
+case "$1" in
+    purge)
+        rm -f /var/lib/sentinel/agent.toml
+        ;;
+esac
+
+exit 0

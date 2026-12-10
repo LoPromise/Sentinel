@@ -1,0 +1,14 @@
+#!/bin/sh
+# sentinel-server postrm: on purge remove the config (but NOT the data —
+# /var/lib/sentinel holds the alert database and PKI; removing it on purge
+# is a deliberate admin act: `rm -rf /var/lib/sentinel`).
+set -e
+
+case "$1" in
+    purge)
+        rm -f /etc/sentinel/server.toml /etc/sentinel/server.toml.example
+        rmdir /etc/sentinel >/dev/null 2>&1 || true
+        ;;
+esac
+
+exit 0

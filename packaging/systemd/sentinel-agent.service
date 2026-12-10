@@ -1,0 +1,32 @@
+[Unit]
+Description=Sentinel security agent (Wazuh replacement)
+Documentation=file:///usr/share/doc/sentinel-agent/README
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+WorkingDirectory=/var/lib/sentinel
+ExecStart=/usr/bin/sentinel-agent run --config /var/lib/sentinel/agent.toml
+Restart=always
+RestartSec=10
+
+# PLAN.md §4.1: the whole agent must fit in 64 MB (measured ~11 MB
+# idle). Hard cap so a runaway agent can never eat the host.
+MemoryMax=64M
+
+# Hardening. The agent only reads system state and writes under
+# /var/lib/sentinel (identity + active-response audit). Active-response
+# scripts it executes inherit this confinement — blast-radius containment
+# per PLAN.md §4.8. Host-privileged probes (hidden processes, SUID drift)
+# are skipped rather than run unprivileged.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sentinel
+
+[Install]
+WantedBy=multi-user.target

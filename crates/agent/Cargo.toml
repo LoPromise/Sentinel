@@ -2,6 +2,8 @@
 name = "sentinel-agent"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+description = "Sentinel security agent: low-memory endpoint collector"
 
 [[bin]]
 name = "sentinel-agent"
@@ -24,3 +26,34 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+
+# --- M5-4 packaging: Debian package (cargo deb --release) -----------------
+[package.metadata.deb]
+maintainer = "Sentinel <sentinel@localhost>"
+depends = "libc6, libgcc-s1"
+section = "security"
+priority = "optional"
+extended-description = """\
+Sentinel agent: low-memory endpoint collector (inventory, FIM, log tail, \
+rootcheck-lite, debsecan CVE matching) for the Sentinel security server. \
+Enroll with: sentinel-agent enroll --server HOST:9443 --ca-cert ... \
+--enroll-key ... --config /var/lib/sentinel/agent.toml"""
+assets = [
+    ["target/release/sentinel-agent", "usr/bin/sentinel-agent", "755"],
+    ["../../packaging/systemd/sentinel-agent.service", "usr/lib/systemd/system/sentinel-agent.service", "644"],
+    ["../../packaging/etc/agent.toml", "usr/share/doc/sentinel-agent/agent.toml.reference", "644"],
+    ["../../README.md", "usr/share/doc/sentinel-agent/README", "644"],
+]
+maintainer-scripts = "../../packaging/debian-agent"
+
+# --- M5-4 packaging: RPM package (cargo generate-rpm --release) -----------
+[package.metadata.generate-rpm]
+assets = [
+    { source = "../../target/release/sentinel-agent", dest = "/usr/bin/sentinel-agent", mode = "755" },
+    { source = "../../packaging/systemd/sentinel-agent.service", dest = "/usr/lib/systemd/system/sentinel-agent.service", mode = "644" },
+    { source = "../../packaging/etc/agent.toml", dest = "/usr/share/doc/sentinel-agent/agent.toml.reference", mode = "644", config = true },
+]
+
+[package.metadata.generate-rpm.scripts]
+post = "../../packaging/rpm-agent/post.sh"
+postun = "../../packaging/rpm-agent/postun.sh"

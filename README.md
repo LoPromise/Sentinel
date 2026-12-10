@@ -23,6 +23,16 @@ no Elasticsearch/OpenSearch, no LLMs. See ../PLAN.md for the full design.
     cargo build            # debug
     cargo build --release  # release (what the RAM gates measure)
 
+## Packaging
+
+    # from crates/server and crates/agent respectively:
+    cargo deb --profile release     # .deb (systemd unit + example config + postinst)
+    cargo generate-rpm              # .rpm equivalents (release profile by default)
+
+Packaging assets live under `packaging/` (systemd units, example configs,
+maintainer scripts); see `docs/install.md`, `docs/rule-authoring.md` and
+`docs/migration-from-wazuh.md`. Package sanity gate: `scripts/package-test.sh`.
+
 ## Run
 
     # 1. start server (generates PKI on first run under <data-dir>/pki)

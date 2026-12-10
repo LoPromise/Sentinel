@@ -1,0 +1,29 @@
+[Unit]
+Description=Sentinel security server (Wazuh replacement)
+Documentation=file:///usr/share/doc/sentinel-server/README
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+ExecStart=/usr/bin/sentinel-server run --config /etc/sentinel/server.toml
+Restart=on-failure
+RestartSec=5
+
+# Soft memory throttle (budget: ~150 MB idle, ~300 MB under load per
+# PLAN.md §4.1). No hard cap: an OOM-killed security server is worse
+# than a throttled one.
+MemoryHigh=400M
+
+# Hardening. Both listeners are high ports (8443/9443), so no
+# capabilities are needed.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sentinel
+
+[Install]
+WantedBy=multi-user.target

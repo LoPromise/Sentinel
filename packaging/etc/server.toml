@@ -1,0 +1,53 @@
+# /etc/sentinel/server.toml — sentinel-server configuration.
+# Installed from server.toml.example on first install; edits survive
+# package upgrades (the .example is only copied when this file is absent).
+
+data_dir = "/var/lib/sentinel"
+
+# mTLS listener for agents.
+agent_listen = "0.0.0.0:8443"
+# HTTPS listener for the REST API + embedded web UI.
+api_listen = "0.0.0.0:9443"
+
+# DNS names / IPs the agent-facing certificate must cover. Agents verify
+# this name against the server cert (rustls ServerName). Add the hostname
+# or IP agents will use to reach this server BEFORE enrolling them.
+server_names = ["localhost"]
+
+# --- M5-1 authentication -------------------------------------------------
+# DISABLED by default: with no password hashes configured the API runs in
+# first-run OPEN mode (anyone on the network can administer). Only sensible
+# on a trusted LAN for a first login.
+#
+# To enable: hash a password with
+#     printf '%s' '<your password>' | sentinel-server hash-password
+# then set BOTH hashes below (the hash strings start with $argon2id$).
+#
+# [auth]
+# admin_password_hash = <paste PHC string here>
+# viewer_password_hash = <paste PHC string here>
+# session_hours = 12
+
+# --- M5-3 alert notifications (optional) ----------------------------------
+# Best-effort fanout of fresh alerts; delivery failures never block the
+# alert pipeline. Channels: webhook / ntfy / mqtt.
+#
+# GOTCHA: TOML array-of-tables headers are ABSOLUTE — channel tables must
+# be spelled [[notifications.channels]], not [[channels]].
+#
+# [notifications]
+# min_level = 3          # minimum alert level (0-15) that gets notified
+#
+# [[notifications.channels]]
+# type = "ntfy"
+# url = "https://ntfy.sh"
+# topic = "sentinel-alerts"
+#
+# [[notifications.channels]]
+# type = "webhook"
+# url = "https://example.internal/hooks/sentinel"
+#
+# [[notifications.channels]]
+# type = "mqtt"
+# url = "mqtt://127.0.0.1:1883"
+# topic = "sentinel/alerts"

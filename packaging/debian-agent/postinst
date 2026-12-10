@@ -1,0 +1,30 @@
+#!/bin/sh
+# sentinel-agent postinst: system user + state dir only. The config and
+# identity are created by `sentinel-agent enroll` (admin act), not here.
+set -e
+
+case "$1" in
+    configure)
+        if ! getent group sentinel >/dev/null 2>&1; then
+            addgroup --system sentinel
+        fi
+        if ! getent passwd sentinel >/dev/null 2>&1; then
+            adduser --system --ingroup sentinel --no-create-home \
+                --home /var/lib/sentinel --shell /usr/sbin/nologin sentinel
+        fi
+
+        mkdir -p /var/lib/sentinel
+        chown sentinel:sentinel /var/lib/sentinel
+        chmod 750 /var/lib/sentinel
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable sentinel-agent.service >/dev/null 2>&1 || true
+        fi
+        ;;
+
+    abort-upgrade|abort-install|abort-upgrade)
+        ;;
+esac
+
+exit 0
