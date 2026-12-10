@@ -1,0 +1,36 @@
+[package]
+name = "sentinel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.sentinel-server]
+path = "../crates/server"
+
+[[bin]]
+name = "rules_toml"
+path = "fuzz_targets/rules_toml.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "evaluate"
+path = "fuzz_targets/evaluate.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "dpkgver"
+path = "fuzz_targets/dpkgver.rs"
+test = false
+doc = false
+
+# Own workspace root so this crate stays out of the main workspace
+# (cargo-fuzz convention; `cargo fuzz` drives it with +nightly).
+[workspace]
