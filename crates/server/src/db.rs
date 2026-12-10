@@ -176,6 +176,24 @@ pub struct AlertIn {
     pub window_ms: i64,
 }
 
+/// One FRESH (non-deduped) alert handed to the M5-3 notifier. The writer
+/// builds it at INSERT time; delivery is best-effort — the notifier queue is
+/// bounded and drops on overflow, so notifications are never load-bearing
+/// and the writer can never block on them.
+#[derive(Debug, Clone, Serialize)]
+pub struct AlertNotice {
+    pub agent_id: String,
+    pub rule_id: u32,
+    pub level: u8,
+    pub group: String,
+    pub description: String,
+    /// JSON array of MITRE technique ids.
+    pub mitre: String,
+    /// Occurrence count at first notification (always 1 for fresh alerts).
+    pub count: u32,
+    pub ts_ms: i64,
+}
+
 /// Messages from the agent port / API into the writer task.
 pub enum DbWrite {
     Events { agent_id: String, rows: Vec<StoredRow> },
@@ -305,7 +323,12 @@ fn fs_create_dir_all(p: &Path) -> Result<()> {
 
 /// Spawn the batched writer task. It flushes on interval or when the batch
 /// reaches `BATCH_ROWS`, and does a final flush when the channel closes.
-pub fn spawn_writer(conn: Arc<Mutex<Connection>>, mut rx: mpsc::Receiver<DbWrite>) -> tokio::task::JoinHandle<()> {
+/// `notify` (M5-3) receives every freshly-inserted alert; None disables it.
+pub fn spawn_writer(
+    conn: Arc<Mutex<Connection>>,
+    mut rx: mpsc::Receiver<DbWrite>,
+    notify: Option<std::sync::mpsc::SyncSender<AlertNotice>>,
+) -> tokio::task::JoinHandle<()> {
     const BATCH_ROWS: usize = 512;
     tokio::spawn(async move {
         let mut buf: Vec<DbWrite> = Vec::new();
@@ -327,23 +350,28 @@ pub fn spawn_writer(conn: Arc<Mutex<Connection>>, mut rx: mpsc::Receiver<DbWrite
                             };
                             buf.push(m);
                             if rows_pending >= BATCH_ROWS {
-                                flush(&conn, &mut buf, &mut rows_pending);
+                                flush(&conn, &mut buf, &mut rows_pending, &notify);
                             }
                         }
                         None => break,
                     }
                 }
                 _ = tick.tick() => {
-                    flush(&conn, &mut buf, &mut rows_pending);
+                    flush(&conn, &mut buf, &mut rows_pending, &notify);
                 }
             }
         }
-        flush(&conn, &mut buf, &mut rows_pending);
+        flush(&conn, &mut buf, &mut rows_pending, &notify);
         debug!("db writer exited");
     })
 }
 
-fn flush(conn: &Arc<Mutex<Connection>>, buf: &mut Vec<DbWrite>, rows_pending: &mut usize) {
+fn flush(
+    conn: &Arc<Mutex<Connection>>,
+    buf: &mut Vec<DbWrite>,
+    rows_pending: &mut usize,
+    notify: &Option<std::sync::mpsc::SyncSender<AlertNotice>>,
+) {
     if buf.is_empty() {
         return;
     }
@@ -413,6 +441,20 @@ fn flush(conn: &Arc<Mutex<Connection>>, buf: &mut Vec<DbWrite>, rows_pending: &m
                                 ],
                             ) {
                                 warn!("insert alert failed: {e}");
+                            } else if let Some(ntx) = notify {
+                                // M5-3: fresh alert — hand it to the notifier.
+                                // Bounded try_send: drops on overflow/full, never
+                                // blocks the writer.
+                                let _ = ntx.try_send(AlertNotice {
+                                    agent_id: a.agent_id.clone(),
+                                    rule_id: a.rule_id,
+                                    level: a.level,
+                                    group: a.group.clone(),
+                                    description: a.description.clone(),
+                                    mitre: a.mitre.clone(),
+                                    count: 1,
+                                    ts_ms: a.ts_ms,
+                                });
                             }
                         }
                         Ok(_) => {}

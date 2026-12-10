@@ -14,6 +14,7 @@ mod db;
 mod debsecan;
 mod dpkgver;
 mod nvd;
+mod notify;
 mod rules;
 mod sca;
 mod scanner;
@@ -284,7 +285,10 @@ async fn run(
     let conn = db::open(&db_path)?;
     let db = Arc::new(Mutex::new(conn));
     let (db_tx, db_rx) = mpsc::channel::<db::DbWrite>(2048);
-    let writer = db::spawn_writer(Arc::clone(&db), db_rx);
+    // M5-3: alert notifications. None when no channels are configured, in
+    // which case the writer skips the notify hook entirely.
+    let notifier = notify::spawn_notifier(&cfg.notifications);
+    let writer = db::spawn_writer(Arc::clone(&db), db_rx, notifier);
     info!("sqlite at {}", db_path.display());
 
     // --- M4: anomaly engine — restore persisted baselines (warm restart) ---
