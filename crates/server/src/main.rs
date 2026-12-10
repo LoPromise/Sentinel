@@ -379,6 +379,45 @@ async fn run(
         });
     }
 
+    // --- M6: retention sweeper + WAL checkpoint timer (PLAN §4.6) ---
+    if cfg.retention.enabled {
+        let tx = db_tx.clone();
+        let rc = cfg.retention.clone();
+        tokio::spawn(async move {
+            let mut sweep = tokio::time::interval(Duration::from_secs(rc.sweep_interval_secs.max(1)));
+            let mut ckpt =
+                tokio::time::interval(Duration::from_secs(rc.checkpoint_interval_secs.max(1)));
+            loop {
+                tokio::select! {
+                    _ = sweep.tick() => {
+                        // Per-table overrides fall back to the global `days`.
+                        let days = |t: &str| rc.tables.get(t).copied().unwrap_or(rc.days) as i64;
+                        let cutoff = |d: i64| {
+                            sentinel_common::now_ms().max(0) as i64 - d.saturating_mul(86_400_000)
+                        };
+                        let msg = db::DbWrite::RetentionSweep {
+                            cutoffs: db::RetentionCutoffs {
+                                events_ms: cutoff(days("events")),
+                                alerts_ms: cutoff(days("alerts")),
+                                malware_scans_ms: cutoff(days("malware_scans")),
+                                active_response_log_ms: cutoff(days("active_response_log")),
+                            },
+                            vacuum_pages: rc.vacuum_pages,
+                        };
+                        if tx.send(msg).await.is_err() {
+                            break; // writer gone — server shutting down
+                        }
+                    }
+                    _ = ckpt.tick() => {
+                        if tx.send(db::DbWrite::WalCheckpoint).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // --- HTTPS API + dashboard ---
     let api_tls = server_tls_config(&pki, None)?;
     let api_listener = TcpListener::bind(&cfg.api_listen)

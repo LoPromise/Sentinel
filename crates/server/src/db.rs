@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS agents (
@@ -218,6 +218,83 @@ pub enum DbWrite {
         /// JSON array of the argv the agent actually ran (empty on rejection).
         argv: String,
     },
+    /// M6 (§4.6): delete time-series rows older than the per-table cutoffs,
+    /// then hand `vacuum_pages` free pages back to the OS.
+    RetentionSweep { cutoffs: RetentionCutoffs, vacuum_pages: u64 },
+    /// M6 (§4.6): `PRAGMA wal_checkpoint(TRUNCATE)` to bound the WAL.
+    WalCheckpoint,
+}
+
+/// Per-table age cutoffs for [`retention_sweep`] (epoch millis; rows with a
+/// timestamp strictly below are deleted).
+#[derive(Debug, Clone, Copy)]
+pub struct RetentionCutoffs {
+    pub events_ms: i64,
+    pub alerts_ms: i64,
+    pub malware_scans_ms: i64,
+    pub active_response_log_ms: i64,
+}
+
+/// Rows deleted by one retention sweep.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RetentionStats {
+    pub events: u64,
+    pub alerts: u64,
+    pub malware_scans: u64,
+    pub active_response_log: u64,
+}
+
+impl RetentionStats {
+    pub fn total(&self) -> u64 {
+        self.events + self.alerts + self.malware_scans + self.active_response_log
+    }
+}
+
+/// Delete time-series rows older than the per-table cutoffs. The FTS5 shadow
+/// table stays in sync via the `events_ad` trigger. Space reclamation: each
+/// `PRAGMA incremental_vacuum` call frees ~one page on current SQLite builds
+/// regardless of its argument, so we loop until the freelist is drained or
+/// `max_pages` is reached — the remainder is picked up by the next sweep.
+/// `auto_vacuum=INCREMENTAL` is guaranteed by [`open`].
+pub fn retention_sweep(
+    conn: &Connection,
+    cutoffs: &RetentionCutoffs,
+    max_pages: u64,
+) -> Result<RetentionStats> {
+    let s = RetentionStats {
+        events: conn.execute(
+            "DELETE FROM events WHERE ts_ms < ?1",
+            params![cutoffs.events_ms],
+        )? as u64,
+        alerts: conn.execute(
+            "DELETE FROM alerts WHERE last_seen_ms < ?1",
+            params![cutoffs.alerts_ms],
+        )? as u64,
+        malware_scans: conn.execute(
+            "DELETE FROM malware_scans WHERE ts_ms < ?1",
+            params![cutoffs.malware_scans_ms],
+        )? as u64,
+        active_response_log: conn.execute(
+            "DELETE FROM active_response_log WHERE ts_ms < ?1",
+            params![cutoffs.active_response_log_ms],
+        )? as u64,
+    };
+    let mut reclaimed = 0u64;
+    while reclaimed < max_pages {
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        if free <= 0 {
+            break;
+        }
+        conn.execute_batch("PRAGMA incremental_vacuum")?;
+        reclaimed += 1;
+    }
+    Ok(s)
+}
+
+/// Keep the WAL bounded under bursty writes (PLAN §4.6).
+pub fn wal_checkpoint(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    Ok(())
 }
 
 /// One SCA check result on its way to the writer (M4).
@@ -291,12 +368,24 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)
         .with_context(|| format!("opening sqlite db {}", path.display()))?;
+    // auto_vacuum MUST be set before journal_mode: on a fresh database the
+    // WAL pragma makes the file "non-empty" and a later auto_vacuum pragma
+    // silently no-ops (verified on SQLite 3.53). Legacy databases (created
+    // before this ordering, or by older releases) keep auto_vacuum=0; convert
+    // them once via pragma + VACUUM so incremental_vacuum can reclaim space.
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
+        "PRAGMA auto_vacuum=INCREMENTAL;
+         PRAGMA journal_mode=WAL;
          PRAGMA synchronous=NORMAL;
-         PRAGMA auto_vacuum=INCREMENTAL;
          PRAGMA busy_timeout=5000;",
     )?;
+    let av: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    if av != 2 {
+        tracing::info!("db has auto_vacuum={av}; converting to INCREMENTAL (one-time VACUUM)");
+        if let Err(e) = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;") {
+            tracing::warn!("auto_vacuum conversion failed (retention reclamation degraded): {e}");
+        }
+    }
     conn.execute_batch(SCHEMA)?;
     // M5-2 migration: ack/suppress columns on alerts landed after the first
     // releases shipped. CREATE TABLE IF NOT EXISTS never touches existing
@@ -347,6 +436,7 @@ pub fn spawn_writer(
                                 DbWrite::AnomalyPersist { rows } => rows.len(),
                                 DbWrite::ScaUpsert { rows } => rows.len(),
                                 DbWrite::ArComplete { .. } => 1,
+                                DbWrite::RetentionSweep { .. } | DbWrite::WalCheckpoint => 0,
                             };
                             buf.push(m);
                             if rows_pending >= BATCH_ROWS {
@@ -526,6 +616,21 @@ fn flush(
                     params![request_id, status, exit_code, output, reason, completed_ms, argv],
                 ) {
                     warn!("active_response_log complete failed: {e}");
+                }
+            }
+            DbWrite::RetentionSweep { cutoffs, vacuum_pages } => {
+                match retention_sweep(&tx, &cutoffs, vacuum_pages) {
+                    Ok(s) if s.total() > 0 => info!(
+                        "retention sweep: deleted {} rows (events={} alerts={} scans={} ar={})",
+                        s.total(), s.events, s.alerts, s.malware_scans, s.active_response_log
+                    ),
+                    Ok(_) => {}
+                    Err(e) => warn!("retention sweep failed: {e}"),
+                }
+            }
+            DbWrite::WalCheckpoint => {
+                if let Err(e) = wal_checkpoint(&tx) {
+                    warn!("wal checkpoint failed: {e}");
                 }
             }
         }
@@ -1213,6 +1318,139 @@ mod tests {
         assert_eq!(evs.len(), 2);
         // newest first
         assert_eq!(evs[0].kind, "inventory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- M6: retention (§4.6) ----------
+
+    #[test]
+    fn retention_sweep_deletes_only_old_rows() {
+        let dir = std::env::temp_dir().join(format!("sentinel-retention-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        {
+            let conn = open(&db_path).unwrap();
+            // Old rows (below cutoff) + new rows (above) in every swept table.
+            conn.execute(
+                "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','auth','old line',1000)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','auth','new line',5000)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO alerts(agent_id, rule_id, level, grp, description, dedup_key, payload, first_seen_ms, last_seen_ms)
+                 VALUES ('a1','6000',5,'test','old alert','k1','{}',1000,1000)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO alerts(agent_id, rule_id, level, grp, description, dedup_key, payload, first_seen_ms, last_seen_ms)
+                 VALUES ('a1','6000',5,'test','new alert','k2','{}',5000,5000)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO malware_scans(agent_id, scan_id, path, size, sha256, verdict, hits, ts_ms)
+                 VALUES ('a1','s1','/tmp/old',1,'h1','clean','',1000)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO malware_scans(agent_id, scan_id, path, size, sha256, verdict, hits, ts_ms)
+                 VALUES ('a1','s2','/tmp/new',1,'h2','clean','',5000)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO active_response_log(request_id, agent_id, script, args, status, ts_ms)
+                 VALUES ('r1','a1','/bin/true','','pending',1000)", [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO active_response_log(request_id, agent_id, script, args, status, ts_ms)
+                 VALUES ('r2','a1','/bin/true','','pending',5000)", [],
+            ).unwrap();
+            // State tables must never be swept.
+            conn.execute(
+                "INSERT INTO agents(agent_id, hostname, enrolled_ms, last_seen_ms) VALUES ('a1','host',1000,5000)", [],
+            ).unwrap();
+
+            let cutoffs = RetentionCutoffs {
+                events_ms: 3000,
+                alerts_ms: 3000,
+                malware_scans_ms: 3000,
+                active_response_log_ms: 3000,
+            };
+            let stats = retention_sweep(&conn, &cutoffs, 0).unwrap();
+            assert_eq!(stats.events, 1);
+            assert_eq!(stats.alerts, 1);
+            assert_eq!(stats.malware_scans, 1);
+            assert_eq!(stats.active_response_log, 1);
+            assert_eq!(stats.total(), 4);
+
+            // FTS shadow table stays in sync via the delete trigger.
+            let fts_old: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'old'", [], |r| r.get(0),
+                )
+                .unwrap();
+            let fts_new: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'new'", [], |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(fts_old, 0);
+            assert_eq!(fts_new, 1);
+
+            // Agents survive the sweep.
+            let agents: i64 = conn
+                .query_row("SELECT count(*) FROM agents", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(agents, 1);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retention_sweep_reclaims_file_space() {
+        let dir = std::env::temp_dir().join(format!("sentinel-retention-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let before;
+        {
+            let conn = open(&db_path).unwrap();
+            // auto_vacuum=INCREMENTAL must be live on this connection.
+            let av: i64 = conn
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(av, 2, "open() must enable incremental auto_vacuum");
+            conn.execute_batch("BEGIN").unwrap();
+            for i in 0..20_000 {
+                conn.execute(
+                    "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz',?1,1000)",
+                    params![format!(
+                        "retention-space line {} with some padding payload to make pages grow {:?}",
+                        i, i
+                    )],
+                ).unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            wal_checkpoint(&conn).unwrap(); // fold WAL into the main db file
+            before = std::fs::metadata(&db_path).unwrap().len();
+
+            let cutoffs = RetentionCutoffs {
+                events_ms: i64::MAX,
+                alerts_ms: i64::MAX,
+                malware_scans_ms: i64::MAX,
+                active_response_log_ms: i64::MAX,
+            };
+            let stats = retention_sweep(&conn, &cutoffs, 1_000_000).unwrap();
+            assert_eq!(stats.events, 20_000);
+            // Freelist fully drained and the file actually shrank.
+            let free: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(free, 0);
+            wal_checkpoint(&conn).unwrap();
+        }
+        let after = std::fs::metadata(&db_path).unwrap().len();
+        assert!(
+            after < before,
+            "expected the db file to shrink after sweep+vacuum: {before} -> {after}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

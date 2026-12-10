@@ -51,3 +51,19 @@ server_names = ["localhost"]
 # type = "mqtt"
 # url = "mqtt://127.0.0.1:1883"
 # topic = "sentinel/alerts"
+
+# --- M6: retention + WAL hygiene (PLAN §4.6) ---
+# Time-series tables (events, alerts, malware_scans, active_response_log)
+# are swept on a timer; freed pages go back to the OS and the WAL is
+# truncated periodically. State tables are never touched.
+[retention]
+enabled = true
+days = 30                    # default age limit
+sweep_interval_secs = 3600   # how often the sweeper runs
+checkpoint_interval_secs = 300
+vacuum_pages = 65536         # max pages reclaimed per sweep
+
+# Per-table overrides (days); anything not listed uses `days`:
+# [retention.tables]
+# events = 14
+# active_response_log = 90

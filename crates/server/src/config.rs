@@ -27,6 +27,9 @@ pub struct ServerConfig {
     /// M5-3 alert notifications: webhook / ntfy / MQTT fanout.
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    /// M6 retention (§4.6): age-based sweeps + WAL checkpointing.
+    #[serde(default)]
+    pub retention: RetentionConfig,
 }
 
 /// M5 auth (PLAN.md §4.9): single admin + optional read-only viewer.
@@ -70,7 +73,68 @@ impl Default for ServerConfig {
             anomaly: AnomalyConfig::default(),
             auth: AuthConfig::default(),
             notifications: NotificationsConfig::default(),
+            retention: RetentionConfig::default(),
         }
+    }
+}
+
+/// Age-based retention + WAL hygiene (M6, PLAN §4.6). Time-series tables
+/// (`events`, `alerts`, `malware_scans`, `active_response_log`) get rows older
+/// than `days` deleted on a timer; freed pages return to the OS via
+/// `incremental_vacuum`, and the WAL is truncated on its own timer so bursty
+/// writes cannot grow it without bound. State tables (agents, SCA results,
+/// feeds, anomaly state) are never swept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionConfig {
+    pub enabled: bool,
+    /// Default age limit in days.
+    pub days: u64,
+    /// How often the sweeper runs.
+    pub sweep_interval_secs: u64,
+    /// How often `PRAGMA wal_checkpoint(TRUNCATE)` runs.
+    pub checkpoint_interval_secs: u64,
+    /// Max pages reclaimed per sweep (each `incremental_vacuum` call frees
+    /// ~one page; the remainder is picked up by the next sweep).
+    pub vacuum_pages: u64,
+    /// Per-table overrides: table name -> days. Known keys: "events",
+    /// "alerts", "malware_scans", "active_response_log".
+    pub tables: HashMap<String, u64>,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            days: 30,
+            sweep_interval_secs: 3600,
+            checkpoint_interval_secs: 300,
+            vacuum_pages: 65_536,
+            tables: HashMap::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_config_defaults_and_overrides() {
+        let cfg: RetentionConfig = toml::from_str("").unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.days, 30);
+        assert!(cfg.tables.is_empty());
+
+        let cfg: RetentionConfig = toml::from_str(
+            "enabled = false\ndays = 7\nsweep_interval_secs = 600\ntables = { events = 14, active_response_log = 90 }",
+        )
+        .unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.days, 7);
+        assert_eq!(cfg.sweep_interval_secs, 600);
+        assert_eq!(cfg.tables.get("events"), Some(&14));
+        assert_eq!(cfg.tables.get("active_response_log"), Some(&90));
     }
 }
 
