@@ -57,6 +57,9 @@ impl Pki {
         let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        // OpenSSL 3.5+ rejects chains whose leaf lacks an AKI when the issuer
+        // carries an SKI (rustls never cared, strict verifiers do).
+        ca_params.use_authority_key_identifier_extension = true;
         ca_params
             .distinguished_name
             .push(DnType::CommonName, "sentinel-ca");
@@ -77,6 +80,7 @@ impl Pki {
             KeyUsagePurpose::KeyEncipherment,
         ];
         srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        srv_params.use_authority_key_identifier_extension = true;
         srv_params
             .distinguished_name
             .push(DnType::CommonName, "sentinel-server");
@@ -108,6 +112,7 @@ impl Pki {
             .distinguished_name
             .push(DnType::CommonName, agent_id);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.use_authority_key_identifier_extension = true;
         let issuer = Issuer::from_ca_cert_pem(
             &self.ca_cert_pem,
             KeyPair::from_pem(&self.ca_key_pem)?,
