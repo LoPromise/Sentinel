@@ -29,7 +29,9 @@ SERVER_PID=$!; PIDS+=("$SERVER_PID")
 sleep 1
 
 echo "== enrolling $N agents"
-KEY="$("$SERVER" new-key --data-dir "$DATA" --uses "$N" | head -1)"
+# no pipe into head: with pipefail a SIGPIPE from head kills the pipeline
+KEY_OUT="$("$SERVER" new-key --data-dir "$DATA" --uses "$N")"
+KEY="${KEY_OUT%%$'\n'*}"
 for i in $(seq 1 "$N"); do
   "$AGENT" enroll --server "$API" --ca-cert "$DATA/pki/ca-cert.pem" \
     --enroll-key "$KEY" --config "$WS/agent-$i.toml" >/dev/null 2>&1

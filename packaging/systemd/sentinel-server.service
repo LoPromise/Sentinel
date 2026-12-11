@@ -12,6 +12,13 @@ ExecStart=/usr/bin/sentinel-server run --config /etc/sentinel/server.toml
 Restart=on-failure
 RestartSec=5
 
+# glibc arena cap. 28 cores => up to 8 arenas per core; agent connect/
+# disconnect churn strands freed blocks across arenas and RSS creeps
+# ~2 MB per 50-agent cycle (measured 157 MB after 8 rounds, still
+# rising). ARENA_MAX=4 flattens it to a ~140 MB plateau (M6 RSS profile,
+# 2026-12-11).
+Environment=MALLOC_ARENA_MAX=4
+
 # Soft memory throttle (budget: ~150 MB idle, ~300 MB under load per
 # PLAN.md §4.1). No hard cap: an OOM-killed security server is worse
 # than a throttled one.
