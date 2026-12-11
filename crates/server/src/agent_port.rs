@@ -170,11 +170,20 @@ impl AgentPort {
         let mut uploads: HashMap<String, Upload> = HashMap::new();
 
         // 4. Stream loop.
+        let mut read_err: Option<anyhow::Error> = None;
         loop {
             let line = match read_line(&mut reader).await {
                 Ok(Some(l)) => l,
                 Ok(None) => break, // clean EOF
-                Err(e) => return Err(e).context("read failed"),
+                Err(e) => {
+                    // Fall through to the shared cleanup below: the forwarder
+                    // owns the writer half and the ar_senders clone keeps
+                    // cmd_rx open, so skipping cleanup would leak the task +
+                    // the write half (a server-initiated close never sends
+                    // FIN, the agent never learns it was disconnected).
+                    read_err = Some(e);
+                    break;
+                }
             };
             match serde_json::from_str::<AgentMsg>(&line) {
                 Ok(AgentMsg::Event(ev)) => {
@@ -242,7 +251,10 @@ impl AgentPort {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&agent_id);
         fw.abort();
-        Ok(())
+        match read_err {
+            Some(e) => Err(e).context("read failed"),
+            None => Ok(()),
+        }
     }
 
     /// M4 (§4.8): push a command (active response) to a live agent session.

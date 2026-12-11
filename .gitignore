@@ -3,3 +3,4 @@ data/
 *.pem
 fuzz/artifacts/
 fuzz/corpus/
+scripts/__pycache__/
