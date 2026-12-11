@@ -36,6 +36,12 @@ use tracing::info;
 use certs::Pki;
 use config::ServerConfig;
 
+/// M6 leak check: heap-profiled allocator when built with `--features dhat`
+/// (scripts/dhat-leak.sh; the server dumps dhat-heap.json on clean exit).
+#[cfg(feature = "dhat")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
 /// Default rule files shipped with the binary; installed into the data dir
 /// on first run so operators can edit them.
 const DEFAULT_DECODERS: &str = include_str!("../../../rules/decoders.toml");
@@ -228,6 +234,12 @@ async fn run(
     agent_listen: Option<String>,
     api_listen: Option<String>,
 ) -> Result<()> {
+    // M6 leak check: start heap profiling. The guard dumps dhat-heap.json
+    // (every allocation still live at that moment) when run() returns —
+    // i.e. on a clean ctrl_c shutdown, after the writer has flushed.
+    #[cfg(feature = "dhat")]
+    let _dhat_profiler = dhat::Profiler::new_heap();
+
     let cfg = load_config(config, data_dir, agent_listen, api_listen)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
 
@@ -344,6 +356,12 @@ async fn run(
     // M4 (§4.8): shared registry of live agent sessions — the API pushes
     // active-response commands through it (see api::ApiState.agent_port).
     let ar_senders = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    // Clean-shutdown signal (watch): the agent port (accept + per-connection
+    // tasks), the anomaly timer, and the retention timer all select on it.
+    // Their `db_tx` clones otherwise keep the writer channel open forever
+    // and the final `writer.await` never returns — every clean ctrl_c
+    // shutdown hung after "shutdown signal received".
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let port = agent_port::AgentPort {
         tls: Arc::new(agent_tls),
         db: Arc::clone(&db),
@@ -354,6 +372,7 @@ async fn run(
         sca_policies: Arc::clone(&policies),
         ws_tx: ws_tx.clone(),
         ar_senders: Arc::clone(&ar_senders),
+        shutdown: shutdown_rx.clone(),
     };
     let api_port = port.clone();
     tokio::spawn(port.run(agent_listener));
@@ -363,17 +382,22 @@ async fn run(
     {
         let eng = Arc::clone(&anomaly_engine);
         let tx = db_tx.clone();
+        let mut shutdown = shutdown_rx.clone();
         let period = cfg.anomaly.persist_secs.max(5);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(period));
             loop {
-                tick.tick().await;
-                let rows = drain_anomaly_rows(&eng, sentinel_common::now_ms().max(0) as u64);
-                if rows.is_empty() {
-                    continue;
-                }
-                if tx.send(db::DbWrite::AnomalyPersist { rows }).await.is_err() {
-                    break; // writer gone — server shutting down
+                tokio::select! {
+                    _ = tick.tick() => {
+                        let rows = drain_anomaly_rows(&eng, sentinel_common::now_ms().max(0) as u64);
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        if tx.send(db::DbWrite::AnomalyPersist { rows }).await.is_err() {
+                            break; // writer gone — server shutting down
+                        }
+                    }
+                    _ = agent_port::shutdown_now(&mut shutdown) => break,
                 }
             }
         });
@@ -382,6 +406,7 @@ async fn run(
     // --- M6: retention sweeper + WAL checkpoint timer (PLAN §4.6) ---
     if cfg.retention.enabled {
         let tx = db_tx.clone();
+        let mut shutdown = shutdown_rx.clone();
         let rc = cfg.retention.clone();
         tokio::spawn(async move {
             let mut sweep = tokio::time::interval(Duration::from_secs(rc.sweep_interval_secs.max(1)));
@@ -389,6 +414,7 @@ async fn run(
                 tokio::time::interval(Duration::from_secs(rc.checkpoint_interval_secs.max(1)));
             loop {
                 tokio::select! {
+                    _ = agent_port::shutdown_now(&mut shutdown) => break,
                     _ = sweep.tick() => {
                         // Per-table overrides fall back to the global `days`.
                         let days = |t: &str| rc.tables.get(t).copied().unwrap_or(rc.days) as i64;
@@ -438,9 +464,13 @@ async fn run(
     info!("API + dashboard: https://{api_addr}");
 
     axum::serve(tls_listener, app.into_make_service())
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("shutdown signal received");
+            // Stop the accept loop, connection tasks, and the timer tasks —
+            // their db_tx clones are what keeps the writer channel (and thus
+            // `writer.await` below) open.
+            let _ = shutdown_tx.send(true);
         })
         .await
         .context("api server error")?;

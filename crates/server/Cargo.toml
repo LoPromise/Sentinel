@@ -9,6 +9,12 @@ description = "Sentinel security server: mTLS agent port, HTTPS API, embedded we
 name = "sentinel-server"
 path = "src/main.rs"
 
+[features]
+# M6 leak check: dhat heap profiling (scripts/dhat-leak.sh).
+# Build with `cargo build -p sentinel-server --features dhat`; the server
+# dumps dhat-heap.json into its CWD on a clean (ctrl_c) shutdown.
+dhat = ["dep:dhat"]
+
 [dependencies]
 anyhow = "1.0.105"
 aho-corasick = "1.1"
@@ -17,6 +23,7 @@ axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23"
 blake3 = "1.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
+dhat = { version = "0.3", optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 rand = "0.9"
 rcgen = { version = "0.14.11", features = ["x509-parser"] }

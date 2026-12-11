@@ -45,6 +45,12 @@ pub struct AgentPort {
     /// Inserted after HelloAck, removed on disconnect. The API and the port
     /// share the same Arc, so a command can reach any connected agent.
     pub ar_senders: Arc<Mutex<HashMap<String, mpsc::Sender<ServerMsg>>>>,
+    /// Clean-shutdown signal (main.rs sends `true` on ctrl_c). The accept
+    /// loop and the per-connection stream loop both select on it: each of
+    /// those tasks owns an AgentPort clone holding a `db_tx`, so without
+    /// this their senders keep the writer channel open forever and the
+    /// final `writer.await` in main never returns (hang after SIGINT).
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Per-connection state for an in-flight file upload awaiting ScanComplete.
@@ -55,33 +61,53 @@ struct Upload {
     buf: Vec<u8>,
 }
 
+/// Resolves when the shutdown watch fires (true) or its sender drops.
+/// Not `Receiver::wait_for`: that returns a `Ref` which ends up in the
+/// `select!` Out type and is not Send.
+pub(crate) async fn shutdown_now(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return; // sender dropped — treat as shutdown
+        }
+    }
+}
+
 impl AgentPort {
     pub async fn run(self, listener: TcpListener) {
         let acceptor = TlsAcceptor::from(self.tls.clone());
+        let mut shutdown = self.shutdown.clone();
         loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("agent port accept failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    continue;
+            tokio::select! {
+                _ = shutdown_now(&mut shutdown) => {
+                    debug!("agent port: shutdown");
+                    break;
                 }
-            };
-            let this = self.clone();
-            let acceptor = acceptor.clone();
-            tokio::spawn(async move {
-                let tls = match acceptor.accept(stream).await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        debug!("agent handshake failed from {peer}: {e}");
-                        return;
-                    }
-                };
-                match this.handle(tls).await {
-                    Ok(()) => debug!("agent connection {peer} closed"),
-                    Err(e) => warn!("agent connection {peer}: {e:#}"),
+                accepted = listener.accept() => {
+                    let (stream, peer) = match accepted {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("agent port accept failed: {e}");
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
+                    let this = self.clone();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let tls = match acceptor.accept(stream).await {
+                            Ok(t) => t,
+                            Err(e) => {
+                                debug!("agent handshake failed from {peer}: {e}");
+                                return;
+                            }
+                        };
+                        match this.handle(tls).await {
+                            Ok(()) => debug!("agent connection {peer} closed"),
+                            Err(e) => warn!("agent connection {peer}: {e:#}"),
+                        }
+                    });
                 }
-            });
+            }
         }
     }
 
@@ -171,19 +197,26 @@ impl AgentPort {
 
         // 4. Stream loop.
         let mut read_err: Option<anyhow::Error> = None;
+        let mut shutdown = self.shutdown.clone();
         loop {
-            let line = match read_line(&mut reader).await {
-                Ok(Some(l)) => l,
-                Ok(None) => break, // clean EOF
-                Err(e) => {
-                    // Fall through to the shared cleanup below: the forwarder
-                    // owns the writer half and the ar_senders clone keeps
-                    // cmd_rx open, so skipping cleanup would leak the task +
-                    // the write half (a server-initiated close never sends
-                    // FIN, the agent never learns it was disconnected).
-                    read_err = Some(e);
-                    break;
-                }
+            let line = tokio::select! {
+                r = read_line(&mut reader) => match r {
+                    Ok(Some(l)) => l,
+                    Ok(None) => break, // clean EOF
+                    Err(e) => {
+                        // Fall through to the shared cleanup below: the forwarder
+                        // owns the writer half and the ar_senders clone keeps
+                        // cmd_rx open, so skipping cleanup would leak the task +
+                        // the write half (a server-initiated close never sends
+                        // FIN, the agent never learns it was disconnected).
+                        read_err = Some(e);
+                        break;
+                    }
+                },
+                // Server shutdown: end the connection like a clean EOF — the
+                // task owns an AgentPort clone (a db_tx sender), so it must
+                // end for the writer channel to close.
+                _ = shutdown_now(&mut shutdown) => break,
             };
             match serde_json::from_str::<AgentMsg>(&line) {
                 Ok(AgentMsg::Event(ev)) => {
