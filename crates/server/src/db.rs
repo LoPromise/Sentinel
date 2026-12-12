@@ -428,6 +428,24 @@ pub fn spawn_writer(
                 msg = rx.recv() => {
                     match msg {
                         Some(m) => {
+                            // M6 (§4.6): the checkpoint must run OUTSIDE the
+                            // flush transaction — PRAGMA wal_checkpoint(TRUNCATE)
+                            // inside an open write transaction fails with
+                            // SQLITE_LOCKED ("database table is locked"), so it
+                            // bypasses the buffer entirely (soak finding, day 1:
+                            // the WARN fired every 300 s; the WAL only stayed
+                            // bounded via SQLite's own auto-checkpoint).
+                            if matches!(m, DbWrite::WalCheckpoint) {
+                                match conn.lock() {
+                                    Ok(g) => {
+                                        if let Err(e) = wal_checkpoint(&g) {
+                                            warn!("wal checkpoint failed: {e}");
+                                        }
+                                    }
+                                    Err(e) => warn!("db lock poisoned (checkpoint): {e}"),
+                                }
+                                continue;
+                            }
                             rows_pending += match &m {
                                 DbWrite::Events { rows, .. } => rows.len(),
                                 DbWrite::Heartbeat { .. } => 1,
@@ -1400,6 +1418,36 @@ mod tests {
                 .unwrap();
             assert_eq!(agents, 1);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_checkpoint_inside_transaction_is_locked() {
+        // Why the writer task runs checkpoints OUTSIDE flush()'s transaction
+        // (soak finding, 2026-12-11): PRAGMA wal_checkpoint(TRUNCATE) issued
+        // while the same connection holds an open write transaction fails with
+        // SQLITE_LOCKED ("database table is locked"). This is the guard — if a
+        // future SQLite ever relaxes it, the writer-level bypass stays correct.
+        let dir = std::env::temp_dir().join(format!("sentinel-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&dir.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz','x',1000)", [],
+        ).unwrap();
+        // Raw BEGIN (not conn.transaction()) so the checkpoint can run while
+        // the write tx is open without a second borrow of `conn`.
+        conn.execute_batch("BEGIN;").unwrap();
+        conn.execute(
+            "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz','y',1001)", [],
+        ).unwrap();
+        let inside = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        conn.execute_batch("ROLLBACK;").unwrap();
+        assert!(
+            inside.is_err(),
+            "TRUNCATE checkpoint inside an open write tx must fail (SQLITE_LOCKED): {inside:?}"
+        );
+        // ...and succeeds once the transaction is gone.
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
