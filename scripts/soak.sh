@@ -13,6 +13,7 @@
 #   - hourly stats row -> stats.csv, watchdog restarts dead components
 #
 # Usage:   scripts/soak.sh [workdir] [--fresh]     (default ~/sentinel-soak)
+#          kill -TERM <soak.sh pid>  -> clean stop + FINAL-REPORT.txt
 # Env:     N_AGENTS=5 RATE=20 RET_DAYS=7 SOAK_DAYS=30 SAMPLE_SECS=3600
 # Resume:  re-run with the same workdir (no --fresh) to continue after a
 #          reboot/kill; --fresh wipes the workdir and starts from zero.
@@ -118,6 +119,7 @@ fi
 SPID="$(cat "$ST/server.pid")"
 STARTED="$(cat "$ST/started.epoch")"
 RESTARTS=0
+SAPID=""
 [ -f "$ST/restarts" ] && RESTARTS="$(cat "$ST/restarts")"
 
 # ------------------------------------------------------------------ watchdog
@@ -145,9 +147,47 @@ watchdog() {
 # instead of waiting for the first sample tick.
 watchdog
 
+# ------------------------------------------------------------------ shutdown
+stop_components() {
+  kill -INT "$(cat "$ST/server.pid")" 2>/dev/null
+  kill "$(cat "$ST/load.pid")" 2>/dev/null
+  for i in $(seq 1 "$N_AGENTS"); do kill "$(cat "$ST/agent-$i.pid")" 2>/dev/null; done
+  sleep 3
+}
+
+final_report() {  # $1 = reason
+  {
+    echo "SOAK FINAL REPORT — $(date -u +%FT%TZ)"
+    echo "reason: $1 | planned_days: $SOAK_DAYS | restarts: $RESTARTS | retention_days: $RET_DAYS"
+    echo "db_bytes: $(stat -c%s "$DATA/sentinel.db" 2>/dev/null) | wal_bytes: $(stat -c%s "$DATA/sentinel.db-wal" 2>/dev/null || echo 0)"
+    echo "--- last 24 stats rows ---"
+    tail -24 "$WS/stats.csv"
+    echo "--- peak server RSS (kB) ---"
+    tail -n +2 "$WS/stats.csv" | cut -d, -f3 | sort -n | tail -1
+    echo "--- max WAL bytes ---"
+    tail -n +2 "$WS/stats.csv" | cut -d, -f5 | sort -n | tail -1
+  } >"$WS/FINAL-REPORT.txt"
+  log "final report -> $WS/FINAL-REPORT.txt"
+  cat "$WS/FINAL-REPORT.txt"
+}
+
+# SIGTERM/SIGINT on the script itself: clean stop + report. The main loop
+# sleeps via `wait` so the trap fires immediately (a plain `sleep N` would
+# only be interrupted once it ended).
+shutdown() {
+  log "=== shutdown signal — stopping ==="
+  kill "$SAPID" 2>/dev/null || true   # orphaned sleep from the interrupted wait
+  stop_components
+  final_report "manual stop (signal)"
+  exit 0
+}
+trap shutdown TERM INT
+
 # ------------------------------------------------------------------ main loop
 while :; do
-  sleep "$SAMPLE_SECS"
+  sleep "$SAMPLE_SECS" &
+  SAPID=$!
+  wait "$SAPID" || true
   NOW="$(date +%s)"
 
   watchdog
@@ -195,23 +235,8 @@ PYEOF
   ELAPSED=$((NOW - STARTED))
   if awk "BEGIN{exit !($ELAPSED >= $SOAK_DAYS * 86400)}"; then
     log "=== soak deadline reached ($SOAK_DAYS days) — shutting down ==="
-    kill -INT "$(cat "$ST/server.pid")" 2>/dev/null
-    kill "$(cat "$ST/load.pid")" 2>/dev/null
-    for i in $(seq 1 "$N_AGENTS"); do kill "$(cat "$ST/agent-$i.pid")" 2>/dev/null; done
-    sleep 3
-    {
-      echo "SOAK FINAL REPORT — $(date -u +%FT%TZ)"
-      echo "duration_days: $SOAK_DAYS | restarts: $RESTARTS | retention_days: $RET_DAYS"
-      echo "db_bytes: $(stat -c%s "$DATA/sentinel.db" 2>/dev/null) | wal_bytes: $(stat -c%s "$DATA/sentinel.db-wal" 2>/dev/null || echo 0)"
-      echo "--- last 24 stats rows ---"
-      tail -24 "$WS/stats.csv"
-      echo "--- peak server RSS (kB) ---"
-      tail -n +2 "$WS/stats.csv" | cut -d, -f3 | sort -n | tail -1
-      echo "--- max WAL bytes ---"
-      tail -n +2 "$WS/stats.csv" | cut -d, -f5 | sort -n | tail -1
-    } >"$WS/FINAL-REPORT.txt"
-    log "final report -> $WS/FINAL-REPORT.txt"
-    cat "$WS/FINAL-REPORT.txt"
+    stop_components
+    final_report "deadline ($SOAK_DAYS days)"
     exit 0
   fi
 done
