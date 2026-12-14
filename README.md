@@ -59,14 +59,28 @@ Dashboard/API: https://<host>:9443/ (self-signed; `-k` for curl).
 
 - `GET  /api/v1/health`
 - `POST /api/v1/enroll`            {enrollment_key, hostname, agent_id?}
+- `GET  /api/v1/enrollment_keys` / `POST /api/v1/enrollment_keys`
+- `DELETE /api/v1/enrollment_keys/{key}`
 - `GET  /api/v1/agents`
 - `GET  /api/v1/agents/{id}/events?limit=N`
 - `GET  /api/v1/agents/{id}/inventory`   latest inventory snapshot
-- `GET  /api/v1/stats`
+- `GET  /api/v1/agents/{id}/cves`        per-agent CVE list (debsecan feed)
+- `GET  /api/v1/cves/fleet` / `GET /api/v1/cves/fleet_hits`
+- `GET  /api/v1/events?limit=N`          fleet-wide event feed
 - `GET  /api/v1/alerts?limit=N`          deduplicated alerts (count, first/last seen)
+- `POST /api/v1/alerts/{id}/ack` / `suppress` / `clear-state`
 - `GET  /api/v1/search?q=...&agent=&limit=N`   FTS5 full-text search over events
 - `GET  /api/v1/rules`                   loaded decoders + rules
+- `GET  /api/v1/sca` / `GET /api/v1/sca/{id}`   SCA fleet + per-agent results
+- `GET  /api/v1/malware/scans`           yara-x scan verdicts
+- `POST /api/v1/active_response` / `GET /api/v1/active_response/log`
+- `GET  /api/v1/stats`
+- `POST /api/v1/auth/login` / `auth/logout`, `GET auth/me`
+                                   argon2id sessions + RBAC; with no password
+                                   hashes configured the API stays open
+                                   (first-run / localhost mode)
 - `GET  /api/v1/ws`                      WebSocket: live agent status + alerts
+- `/app.js`, `/style.css`, `/favicon.svg` — embedded SPA assets
 
 ## Rules
 
@@ -75,20 +89,61 @@ Dashboard/API: https://<host>:9443/ (self-signed; `-k` for curl).
 MITRE technique ids, dedup window). The server validates the rule set at
 startup and refuses to start on errors; `check-rules` does the same offline.
 
-## Tests
+## Tests & gates
 
-    cargo test
+    cargo test                     # 120 unit tests
 
-## Load / RAM gates
+Milestone e2e scripts (self-contained PKI/config/workdir per run):
 
-    cargo build --release
     scripts/smoke.sh               # end-to-end functional check (debug build)
     scripts/m1-test.sh             # M1 detection pipeline: alerts+dedup, MITRE,
                                    # FTS search, inventory, FIM, stats
-    scripts/m0-load.sh             # 50 agents, bursty log load, RSS gates:
-                                   #   server <= 150 MB, agent <= 30 MB
+    scripts/m2-test.sh             # M2 CVE matching (debsecan feed)
+    scripts/m3-test.sh             # M3 yara-x scan pipeline + rootcheck-lite
+    scripts/m4-test.sh             # M4 anomaly pipeline
+    scripts/m4-sca-test.sh         # M4 SCA round trip
+    scripts/m4-ar-test.sh          # M4 active response (+ allowlist negative test)
+    scripts/m5-test.sh             # M5 auth/UI/notifications
+    scripts/package-test.sh        # .deb/.rpm sanity gate
 
-## Security model (M0)
+RAM gates:
+
+    scripts/m0-load.sh             # 50 agents, bursty log load:
+                                   #   server <= 150 MB, agent <= 30 MB
+    scripts/rss-profile.sh         # staged-lifecycle RSS (smaps_rollup)
+    scripts/rss-churn.sh           # N-agent connect/disconnect churn cycles
+
+Hardening gates (M6):
+
+    scripts/fuzz.sh                # cargo-fuzz: rules_toml/evaluate/dpkgver
+    scripts/ar-upload-pentest.sh   # agent-port AR/upload pentest, 40 checks
+                                   #   (needs `cargo build` debug first)
+    scripts/dhat-leak.sh           # 50 agents x 3 churn rounds + heap dump
+    scripts/dhat-analyze.py        # dhat-heap.json analysis
+
+Long tests move to the back — they run on the efficient machine (BlackNas),
+not the dev box:
+
+    scripts/soak.sh                # retention soak (#8): orchestrator + mTLS
+                                   # load generator (soak-load.py); hourly
+                                   # stats.csv, watchdog, resume support;
+                                   # kill -TERM <pid> = clean stop + report
+
+## Hardening (M6) — results
+
+- Retention sweeper + WAL checkpointing: bounded DB/WAL under load.
+- Fuzzing: 3 ASan+sancov targets (`fuzz/`, cargo-fuzz 0.13.2).
+- RSS: idle 28 MB, ~2 MB per agent connection; `MALLOC_ARENA_MAX=4` in the
+  systemd unit caps churn creep.
+- Agent-port pentest: 40 checks PASS (findings F1–F6: AR audit-row forgery,
+  forwarder leak, clean-shutdown deadlock — all fixed).
+- dhat leak check: no leaks — 0.1 MiB live of 590 MiB churned.
+- Soak (68.6 h @ 20 ev/s): 4.2M events, 101k alerts, RSS 38–54 MB flat,
+  WAL ≤ 4.7 MiB, 1 restart, 0 watchdog WARNs; caught + fixed the
+  WAL-checkpoint SQLITE_LOCKED bug. Open sliver: the day-7 retention
+  plateau — deferred to the BlackNas run.
+
+## Security model
 
 - Server is its own CA; per-agent client certs (CN = agent_id), server cert
   with SANs from `server_names` + localhost + 127.0.0.1.
