@@ -195,7 +195,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sentinel-authtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let conn = crate::db::open(&dir.join("test.db")).unwrap();
-        let now = 1_000_000u64;
+        // ms-scale `now`, exactly like db::now_ms() — a seconds-scale `now`
+        // would hide a ttl_secs/now_ms unit mixup in create_session.
+        let now = 1_700_000_000_000u64;
         let token = new_token();
         let th = token_hash(&token);
 
@@ -208,8 +210,8 @@ mod tests {
         assert_eq!(user, "admin");
         assert_eq!(created, now as i64);
 
-        // expired -> gone (and pruned)
-        assert!(crate::db::session_lookup(&conn, &th, now + 3601).unwrap().is_none());
+        // expired -> gone (and pruned); 3600 s ttl = 3_600_000 ms
+        assert!(crate::db::session_lookup(&conn, &th, now + 3_600_001).unwrap().is_none());
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
             .unwrap();

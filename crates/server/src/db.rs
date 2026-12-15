@@ -1106,7 +1106,12 @@ pub fn create_session(
     conn.execute(
         "INSERT INTO sessions (token_hash, username, created_ms, expires_ms)
          VALUES (?1, ?2, ?3, ?4)",
-        rusqlite::params![token_hash, username, now as i64, (now + ttl_secs) as i64],
+        rusqlite::params![
+            token_hash,
+            username,
+            now as i64,
+            (now + ttl_secs.saturating_mul(1000)) as i64
+        ],
     )?;
     Ok(())
 }
