@@ -1,38 +1,39 @@
 //! HTTPS API + built-in web UI (M1).
 //!
 //! Endpoints:
-//!   POST /api/v1/enroll              — exchange enrollment key for client cert
-//!   GET  /api/v1/agents              — fleet list
+//!   POST /api/v1/enroll — exchange enrollment key for client cert
+//!   GET  /api/v1/agents — fleet list
 //!   GET  /api/v1/agents/{id}/events  — recent events (limit query param)
 //!   GET  /api/v1/agents/{id}/inventory — latest inventory snapshot
-//!   GET  /api/v1/alerts              — recent alerts (filters + ack/suppress state)
-//!   POST /api/v1/alerts/{id}/ack      — acknowledge an alert (admin)
+//!   GET  /api/v1/alerts — recent alerts (filters + ack/suppress state)
+//!   POST /api/v1/alerts/{id}/ack — acknowledge an alert (admin)
 //!   POST /api/v1/alerts/{id}/suppress — suppress an alert (admin)
 //!   POST /api/v1/alerts/{id}/clear-state — clear ack/suppress (admin)
-//!   GET  /api/v1/sca                 — fleet SCA scores (per agent+policy)
-//!   GET  /api/v1/sca/{id}            — one agent's latest SCA check results
-//!   GET  /api/v1/search              — FTS search over event payloads
-//!   GET  /api/v1/rules               — loaded decoders + rules
-//!   GET  /api/v1/events              — newest events fleet-wide (dashboard ticker)
-//!   GET  /api/v1/cves/fleet_hits     — fleet CVE hits grouped per CVE (admin)
-//!   GET  /api/v1/enrollment_keys     — list keys (admin); POST creates one
+//!   GET  /api/v1/sca — fleet SCA scores (per agent+policy)
+//!   GET  /api/v1/sca/{id} — one agent's latest SCA check results
+//!   GET  /api/v1/search — FTS search over event payloads
+//!   GET  /api/v1/rules — loaded decoders + rules
+//!   GET  /api/v1/events — newest events fleet-wide (dashboard ticker)
+//!   GET  /api/v1/cves/fleet_hits — fleet CVE hits grouped per CVE (admin)
+//!   GET  /api/v1/enrollment_keys — list keys (admin); POST creates one
 //!   DELETE /api/v1/enrollment_keys/{key} — revoke a key (admin)
-//!   GET  /api/v1/ws                  — live alert/agent stream (WebSocket)
-//!   GET  /api/v1/stats               — counters
-//!   GET  /api/v1/health              — liveness
-//!   GET  /                           — embedded web UI (rust-embed static SPA)
+//!   GET  /api/v1/ws — live alert/agent stream (WebSocket)
+//!   GET  /api/v1/stats — counters
+//!   GET  /api/v1/health — liveness
+//!   GET  / — embedded web UI (rust-embed static SPA)
+use utoipa::OpenApi as _;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::extract::ws::Message;
+use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rusqlite::Connection;
 use rust_embed::RustEmbed;
-use serde::Deserialize;
 use sentinel_common::{EnrollRequest, EnrollResponse};
+use serde::Deserialize;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -88,8 +89,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/search", get(search))
         .route("/api/v1/rules", get(get_rules))
         .route("/api/v1/events", get(events_fleet))
-        .route("/api/v1/enrollment_keys", get(enrollment_keys_list).post(enrollment_key_create))
-        .route("/api/v1/enrollment_keys/{key}", delete(enrollment_key_revoke))
+        .route(
+            "/api/v1/enrollment_keys",
+            get(enrollment_keys_list).post(enrollment_key_create),
+        )
+        .route(
+            "/api/v1/enrollment_keys/{key}",
+            delete(enrollment_key_revoke),
+        )
         .route("/api/v1/ws", get(ws))
         .route("/api/v1/stats", get(stats))
         // M5 auth (§4.9)
@@ -100,6 +107,9 @@ pub fn router(state: ApiState) -> Router {
         .route("/app.js", get(asset_js))
         .route("/style.css", get(asset_css))
         .route("/favicon.svg", get(asset_favicon))
+        // OpenAPI (§4.9): generated spec + swagger-ui page
+        .route("/api/v1/openapi.json", get(openapi_json))
+        .route("/api/v1/docs", get(docs_html))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -151,14 +161,12 @@ async fn require_auth(
         }
     }
     let mut req = req;
-    req.extensions_mut().insert(crate::auth::Session {
-        username,
-        role,
-    });
+    req.extensions_mut()
+        .insert(crate::auth::Session { username, role });
     next.run(req).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct LoginReq {
     username: String,
     password: String,
@@ -166,7 +174,17 @@ struct LoginReq {
 
 /// POST /api/v1/auth/login — verify credentials, mint a session cookie.
 /// Uniform 401 on bad username/password (no user enumeration).
-async fn auth_login(State(st): State<ApiState>, Json(req): Json<LoginReq>) -> axum::response::Response {
+#[utoipa::path(
+ post,
+ path = "/api/v1/auth/login",
+ tag = "auth",
+ request_body(content = LoginReq, description = "credentials"),
+ responses((status = 200, description = "session cookie on success, uniform 401 on failure")),
+)]
+async fn auth_login(
+    State(st): State<ApiState>,
+    Json(req): Json<LoginReq>,
+) -> axum::response::Response {
     let phc = match req.username.trim() {
         "admin" => st.auth.admin_password_hash.as_deref(),
         "viewer" => st.auth.viewer_password_hash.as_deref(),
@@ -198,7 +216,13 @@ async fn auth_login(State(st): State<ApiState>, Json(req): Json<LoginReq>) -> ax
                     .into_response();
             }
         };
-        db::create_session(&mut conn, &crate::auth::token_hash(&token), req.username.trim(), db::now_ms(), ttl)
+        db::create_session(
+            &mut conn,
+            &crate::auth::token_hash(&token),
+            req.username.trim(),
+            db::now_ms(),
+            ttl,
+        )
     };
     if let Err(e) = res {
         warn!("session create failed: {e:#}");
@@ -216,15 +240,24 @@ async fn auth_login(State(st): State<ApiState>, Json(req): Json<LoginReq>) -> ax
             crate::auth::session_cookie(&token, ttl as i64),
         )],
         Json(serde_json::json!({
-            "username": req.username.trim(),
-            "role": crate::auth::role_for(req.username.trim(), &st.auth),
+        "username": req.username.trim(),
+        "role": crate::auth::role_for(req.username.trim(), &st.auth),
         })),
     )
         .into_response()
 }
 
 /// POST /api/v1/auth/logout — revoke the presented session.
-async fn auth_logout(State(st): State<ApiState>, headers: axum::http::HeaderMap) -> axum::response::Response {
+#[utoipa::path(
+ post,
+ path = "/api/v1/auth/logout",
+ tag = "auth",
+ responses((status = 200, description = "session cleared")),
+)]
+async fn auth_logout(
+    State(st): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
     if let Some(t) = crate::auth::cookie_value(&headers, crate::auth::SESSION_COOKIE) {
         if let Ok(mut conn) = st.db.lock() {
             if let Err(e) = db::revoke_session(&mut conn, &crate::auth::token_hash(&t)) {
@@ -234,17 +267,29 @@ async fn auth_logout(State(st): State<ApiState>, headers: axum::http::HeaderMap)
     }
     (
         StatusCode::NO_CONTENT,
-        [(axum::http::header::SET_COOKIE, crate::auth::expired_cookie())],
+        [(
+            axum::http::header::SET_COOKIE,
+            crate::auth::expired_cookie(),
+        )],
     )
         .into_response()
 }
 
 /// GET /api/v1/auth/me — public bootstrap for the SPA: tells it whether a
 /// valid session exists and whether auth is configured at all.
-async fn auth_me(State(st): State<ApiState>, headers: axum::http::HeaderMap) -> axum::response::Response {
+#[utoipa::path(
+ get,
+ path = "/api/v1/auth/me",
+ tag = "auth",
+ responses((status = 200, description = "current session identity")),
+)]
+async fn auth_me(
+    State(st): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
     let mut body = serde_json::json!({
-        "authenticated": false,
-        "auth_enabled": st.auth.enabled(),
+    "authenticated": false,
+    "auth_enabled": st.auth.enabled(),
     });
     if let Some(t) = crate::auth::cookie_value(&headers, crate::auth::SESSION_COOKIE) {
         if let Ok(conn) = st.db.lock() {
@@ -252,10 +297,10 @@ async fn auth_me(State(st): State<ApiState>, headers: axum::http::HeaderMap) -> 
                 db::session_lookup(&conn, &crate::auth::token_hash(&t), db::now_ms())
             {
                 body = serde_json::json!({
-                    "authenticated": true,
-                    "auth_enabled": st.auth.enabled(),
-                    "username": username,
-                    "role": crate::auth::role_for(&username, &st.auth),
+                "authenticated": true,
+                "auth_enabled": st.auth.enabled(),
+                "username": username,
+                "role": crate::auth::role_for(&username, &st.auth),
                 });
             }
         }
@@ -263,10 +308,23 @@ async fn auth_me(State(st): State<ApiState>, headers: axum::http::HeaderMap) -> 
     Json(body).into_response()
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/health",
+ tag = "system",
+ responses((status = 200, description = "liveness probe")),
+)]
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "service": "sentinel-server" }))
 }
 
+#[utoipa::path(
+ post,
+ path = "/api/v1/enroll",
+ tag = "enrollment",
+ request_body(content = sentinel_common::EnrollRequest, description = "enrollment key + hostname"),
+ responses((status = 200, description = "issued identity material")),
+)]
 async fn enroll(
     State(st): State<ApiState>,
     headers: axum::http::HeaderMap,
@@ -365,27 +423,53 @@ fn agent_addr_for(listen: &str, host_header: Option<&str>) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/agents",
+ tag = "agents",
+ responses((status = 200, description = "registered agents with last-seen state")),
+)]
 async fn agents(State(st): State<ApiState>) -> impl IntoResponse {
     let conn = match st.db.lock() {
         Ok(c) => c,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
+        }
     };
     match db::list_agents(&conn) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("list_agents: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct EventsQuery {
     pub limit: Option<i64>,
     /// Optional ?agent= narrows fleet events to one agent.
     pub agent: Option<String>,
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/agents/{id}/events",
+ tag = "agents",
+ params(
+ ("id" = String, Path, description = "agent id"),
+ EventsQuery,
+ ),
+ responses((status = 200, description = "event stream window for one agent")),
+)]
 async fn agent_events(
     State(st): State<ApiState>,
     Path(id): Path<String>,
@@ -395,18 +479,35 @@ async fn agent_events(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::recent_events(&conn, &id, limit) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("recent_events: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/agents/{id}/inventory",
+ tag = "agents",
+ params(
+ ("id" = String, Path, description = "agent id"),
+ ),
+ responses((status = 200, description = "latest package inventory of one agent")),
+)]
 async fn agent_inventory(
     State(st): State<ApiState>,
     Path(id): Path<String>,
@@ -414,20 +515,32 @@ async fn agent_inventory(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::latest_inventory(&conn, &id) {
         Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"no inventory yet"}))).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"no inventory yet"})),
+        )
+            .into_response(),
         Err(e) => {
             warn!("latest_inventory: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct CvesQuery {
     /// Restrict matching to these suites; default: every suite in the feed store.
     pub suite: Option<Vec<String>>,
@@ -435,6 +548,16 @@ pub struct CvesQuery {
 
 /// CVE findings for one agent: matches its latest package inventory against
 /// the stored debsecan feed (server-side matching, agents stay thin).
+#[utoipa::path(
+ get,
+ path = "/api/v1/agents/{id}/cves",
+ tag = "cves",
+ params(
+ ("id" = String, Path, description = "agent id"),
+ CvesQuery,
+ ),
+ responses((status = 200, description = "CVE findings incl. feed_error when the advisory feed is stale")),
+)]
 async fn agent_cves(
     State(st): State<ApiState>,
     Path(id): Path<String>,
@@ -443,7 +566,11 @@ async fn agent_cves(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
 
@@ -454,7 +581,9 @@ async fn agent_cves(
     if suites.is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error":"no feeds loaded; run `sentinel-server refresh-feeds`"})),
+            Json(
+                serde_json::json!({"error":"no feeds loaded; run `sentinel-server refresh-feeds`"}),
+            ),
         )
             .into_response();
     }
@@ -462,11 +591,19 @@ async fn agent_cves(
     let payload = match db::latest_inventory(&conn, &id) {
         Ok(Some(v)) => v,
         Ok(None) => {
-            return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"no inventory yet"}))).into_response()
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error":"no inventory yet"})),
+            )
+                .into_response()
         }
         Err(e) => {
             warn!("latest_inventory: {e}");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response();
         }
     };
 
@@ -475,27 +612,30 @@ async fn agent_cves(
     let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
     match debsecan::match_debsecan(&conn, &packages, &suite_refs) {
         Ok(report) => {
-            let feed_ms: Option<i64> =
-                advisory::get_feed_meta(&conn, "debsecan_refreshed_ms").and_then(|v| v.parse().ok());
+            let feed_ms: Option<i64> = advisory::get_feed_meta(&conn, "debsecan_refreshed_ms")
+                .and_then(|v| v.parse().ok());
             // Last feed failure (debsecan or nvd), cleared by a clean refresh.
-            let feed_err =
-                advisory::get_feed_meta(&conn, "feed_error").filter(|s| !s.is_empty());
+            let feed_err = advisory::get_feed_meta(&conn, "feed_error").filter(|s| !s.is_empty());
             Json(serde_json::json!({
-                "agent_id": id,
-                "suites": suite_refs,
-                "feed_refreshed_ms": feed_ms,
-                "feed_error": feed_err,
-                "packages_checked": report.packages_checked,
-                "malformed_versions": report.malformed_versions,
-                "packages_without_source": report.packages_without_source,
-                "hit_count": report.hits.len(),
-                "hits": report.hits,
+            "agent_id": id,
+            "suites": suite_refs,
+            "feed_refreshed_ms": feed_ms,
+            "feed_error": feed_err,
+            "packages_checked": report.packages_checked,
+            "malformed_versions": report.malformed_versions,
+            "packages_without_source": report.packages_without_source,
+            "hit_count": report.hits.len(),
+            "hits": report.hits,
             }))
             .into_response()
         }
         Err(e) => {
             warn!("match_debsecan: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"match"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"match"})),
+            )
+                .into_response()
         }
     }
 }
@@ -540,18 +680,32 @@ fn payload_packages(payload: &serde_json::Value) -> Vec<debsecan::InstalledPkg> 
 /// inventory and cached per (agent, inventory ts_ms). Returns 200 even when
 /// no feeds are loaded (counts are null) so the dashboard can render a hint
 /// instead of an error.
+#[utoipa::path(
+ get,
+ path = "/api/v1/cves/fleet",
+ tag = "cves",
+ responses((status = 200, description = "fleet-wide CVE view")),
+)]
 async fn cves_fleet(State(st): State<ApiState>) -> axum::response::Response {
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     let suites = debsecan::stored_suites(&conn).unwrap_or_default();
     let mut cache = match st.cve_cache.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"cache"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"cache"})),
+            )
+                .into_response()
         }
     };
 
@@ -587,7 +741,8 @@ async fn cves_fleet(State(st): State<ApiState>) -> axum::response::Response {
                     }
                     Err(e) => {
                         warn!("cves_fleet match_debsecan({}): {e}", a.agent_id);
-                        agents_out.push(serde_json::json!({"agent_id": a.agent_id, "cve_hits": null}));
+                        agents_out
+                            .push(serde_json::json!({"agent_id": a.agent_id, "cve_hits": null}));
                         continue;
                     }
                 }
@@ -597,14 +752,14 @@ async fn cves_fleet(State(st): State<ApiState>) -> axum::response::Response {
     }
 
     Json(serde_json::json!({
-        "feeds_loaded": !suites.is_empty(),
-        "suites": suites,
-        "agents": agents_out,
+    "feeds_loaded": !suites.is_empty(),
+    "suites": suites,
+    "agents": agents_out,
     }))
     .into_response()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct AlertsQuery {
     pub limit: Option<i64>,
     pub agent: Option<String>,
@@ -628,6 +783,15 @@ fn parse_bool_flag(s: &str) -> Option<bool> {
     }
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/alerts",
+ tag = "alerts",
+ params(
+ AlertsQuery,
+ ),
+ responses((status = 200, description = "alert list with filters")),
+)]
 async fn alerts(
     State(st): State<ApiState>,
     Query(q): Query<AlertsQuery>,
@@ -646,14 +810,22 @@ async fn alerts(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::list_alerts_filtered(&conn, &filter, limit) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("list_alerts_filtered: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
@@ -661,9 +833,20 @@ async fn alerts(
 /// Username of the acting session (for ack audit). Falls back to "system"
 /// when auth is disabled (open first-run mode).
 fn acting_user(session: Option<&crate::auth::Session>) -> String {
-    session.map(|s| s.username.clone()).unwrap_or_else(|| "system".to_string())
+    session
+        .map(|s| s.username.clone())
+        .unwrap_or_else(|| "system".to_string())
 }
 
+#[utoipa::path(
+ post,
+ path = "/api/v1/alerts/{id}/ack",
+ tag = "alerts",
+ params(
+ ("id" = i64, Path, description = "alert id"),
+ ),
+ responses((status = 200, description = "acknowledged")),
+)]
 async fn alert_ack(
     State(st): State<ApiState>,
     session: Option<Extension<crate::auth::Session>>,
@@ -673,7 +856,11 @@ async fn alert_ack(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::ack_alert(&conn, id, &user, db::now_ms() as i64) {
@@ -685,17 +872,31 @@ async fn alert_ack(
             .into_response(),
         Err(e) => {
             warn!("ack_alert({id}): {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct SuppressReq {
     #[serde(default)]
     pub reason: String,
 }
 
+#[utoipa::path(
+ post,
+ path = "/api/v1/alerts/{id}/suppress",
+ tag = "alerts",
+ params(
+ ("id" = i64, Path, description = "alert id"),
+ ),
+ request_body(content = SuppressReq, description = "suppress reason"),
+ responses((status = 200, description = "suppressed (rule stays loaded, future alerts silenced)")),
+)]
 async fn alert_suppress(
     State(st): State<ApiState>,
     Path(id): Path<i64>,
@@ -712,7 +913,11 @@ async fn alert_suppress(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::suppress_alert(&conn, id, &reason, db::now_ms() as i64) {
@@ -724,11 +929,24 @@ async fn alert_suppress(
             .into_response(),
         Err(e) => {
             warn!("suppress_alert({id}): {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
+#[utoipa::path(
+ post,
+ path = "/api/v1/alerts/{id}/clear-state",
+ tag = "alerts",
+ params(
+ ("id" = i64, Path, description = "alert id"),
+ ),
+ responses((status = 200, description = "cooldown/novelty state cleared")),
+)]
 async fn alert_clear_state(
     State(st): State<ApiState>,
     Path(id): Path<i64>,
@@ -736,7 +954,11 @@ async fn alert_clear_state(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::clear_alert_state(&conn, id) {
@@ -748,44 +970,76 @@ async fn alert_clear_state(
             .into_response(),
         Err(e) => {
             warn!("clear_alert_state({id}): {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
 /// Fleet-wide SCA scores (M4): one row per (agent, policy) with pass/total.
+#[utoipa::path(
+ get,
+ path = "/api/v1/sca",
+ tag = "sca",
+ responses((status = 200, description = "fleet SCA results")),
+)]
 async fn sca_fleet(State(st): State<ApiState>) -> axum::response::Response {
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::sca_summary(&conn) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("sca_summary: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
 /// One agent's latest SCA results per check (M4).
-async fn sca_agent(
-    State(st): State<ApiState>,
-    Path(id): Path<String>,
-) -> axum::response::Response {
+#[utoipa::path(
+ get,
+ path = "/api/v1/sca/{id}",
+ tag = "sca",
+ params(
+ ("id" = String, Path, description = "agent id"),
+ ),
+ responses((status = 200, description = "one agent's SCA results")),
+)]
+async fn sca_agent(State(st): State<ApiState>, Path(id): Path<String>) -> axum::response::Response {
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::sca_details(&conn, &id) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("sca_details: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
@@ -794,7 +1048,7 @@ async fn sca_agent(
 /// references an agent-local allowlist entry by NAME — the agent's own gates
 /// (allowlist, cooldown, hourly cap, argv validation) decide what runs.
 /// The request is audited server-side even when the agent is unreachable.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ActiveResponseRequest {
     pub agent_id: String,
     pub script: String,
@@ -804,6 +1058,13 @@ pub struct ActiveResponseRequest {
     pub alert_id: Option<i64>,
 }
 
+#[utoipa::path(
+ post,
+ path = "/api/v1/active_response",
+ tag = "active_response",
+ request_body(content = ActiveResponseRequest, description = "script + args to run"),
+ responses((status = 200, description = "command pushed to a live agent session")),
+)]
 async fn active_response(
     State(st): State<ApiState>,
     Json(req): Json<ActiveResponseRequest>,
@@ -813,21 +1074,25 @@ async fn active_response(
     let args_json = serde_json::to_string(&req.args).unwrap_or_else(|_| "[]".into());
 
     // 1. Audit the request FIRST (§4.8: every request is stored server-side,
-    //    even when delivery fails).
+    // even when delivery fails).
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     if let Err(e) = conn.execute(
-        "INSERT INTO active_response_log(request_id, agent_id, script, args, alert_id, status, ts_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'requested', ?6)",
-        rusqlite::params![request_id, req.agent_id, req.script, args_json, req.alert_id, ts_ms],
-    ) {
-        warn!("active_response_log insert failed: {e}");
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response();
-    }
+ "INSERT INTO active_response_log(request_id, agent_id, script, args, alert_id, status, ts_ms)
+ VALUES (?1, ?2, ?3, ?4, ?5, 'requested', ?6)",
+ rusqlite::params![request_id, req.agent_id, req.script, args_json, req.alert_id, ts_ms],
+ ) {
+ warn!("active_response_log insert failed: {e}");
+ return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response();
+ }
     drop(conn);
 
     // 2. Deliver to the live session (never queued — §4.8).
@@ -858,19 +1123,34 @@ async fn active_response(
 
     let status = if delivered { "requested" } else { "no_agent" };
     (
-        if delivered { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
-        Json(serde_json::json!({"request_id": request_id, "status": status, "delivered": delivered})),
+        if delivered {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(
+            serde_json::json!({"request_id": request_id, "status": status, "delivered": delivered}),
+        ),
     )
         .into_response()
 }
 
 /// M4 (§4.8): the active-response audit trail, newest first.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct ActiveResponseLogQuery {
     pub limit: Option<i64>,
     pub agent: Option<String>,
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/active_response/log",
+ tag = "active_response",
+ params(
+ ActiveResponseLogQuery,
+ ),
+ responses((status = 200, description = "AR execution log")),
+)]
 async fn active_response_log(
     State(st): State<ApiState>,
     Query(q): Query<ActiveResponseLogQuery>,
@@ -879,25 +1159,42 @@ async fn active_response_log(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::ar_log(&conn, q.agent.as_deref(), limit) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("ar_log: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
 /// Recent malware scans (M3): newest first, optionally filtered by agent.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct MalwareScansQuery {
     pub limit: Option<i64>,
     pub agent: Option<String>,
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/malware/scans",
+ tag = "malware",
+ params(
+ MalwareScansQuery,
+ ),
+ responses((status = 200, description = "YARA/ClamAV scan results")),
+)]
 async fn malware_scans(
     State(st): State<ApiState>,
     Query(q): Query<MalwareScansQuery>,
@@ -906,7 +1203,11 @@ async fn malware_scans(
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::list_malware_scans(&conn, limit) {
@@ -918,43 +1219,74 @@ async fn malware_scans(
         }
         Err(e) => {
             warn!("list_malware_scans: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct SearchQuery {
     pub q: Option<String>,
     pub agent: Option<String>,
     pub limit: Option<i64>,
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/search",
+ tag = "system",
+ params(
+ SearchQuery,
+ ),
+ responses((status = 200, description = "full-text event search")),
+)]
 async fn search(
     State(st): State<ApiState>,
     Query(q): Query<SearchQuery>,
 ) -> axum::response::Response {
     let query = q.q.unwrap_or_default();
     if query.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"empty query"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"empty query"})),
+        )
+            .into_response();
     }
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     };
     match db::search_events(&conn, &query, q.agent.as_deref(), limit) {
         Ok(rows) => Json(rows).into_response(),
         Err(e) => {
             warn!("search_events: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
 
 /// Dump the loaded rule set (decoders + rules) for inspection/debugging.
+#[utoipa::path(
+ get,
+ path = "/api/v1/rules",
+ tag = "rules",
+ responses((status = 200, description = "loaded decoders and rules")),
+)]
 async fn get_rules(State(st): State<ApiState>) -> axum::response::Response {
     let decoders: Vec<serde_json::Value> = st
         .rules
@@ -968,18 +1300,18 @@ async fn get_rules(State(st): State<ApiState>) -> axum::response::Response {
         .iter()
         .map(|r| {
             serde_json::json!({
-                "id": r.id,
-                "level": r.level,
-                "group": r.group,
-                "description": r.description,
-                "decoder": r.decoder,
-                "dedup_secs": r.dedup_secs,
-                "mitre": r.mitre,
-                "conditions": r.conditions.iter().map(|c| serde_json::json!({
-                    "field": c.field,
-                    "kind": format!("{:?}", c.kind).to_lowercase(),
-                    "value": c.value,
-                })).collect::<Vec<_>>(),
+            "id": r.id,
+            "level": r.level,
+            "group": r.group,
+            "description": r.description,
+            "decoder": r.decoder,
+            "dedup_secs": r.dedup_secs,
+            "mitre": r.mitre,
+            "conditions": r.conditions.iter().map(|c| serde_json::json!({
+            "field": c.field,
+            "kind": format!("{:?}", c.kind).to_lowercase(),
+            "value": c.value,
+            })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -989,10 +1321,13 @@ async fn get_rules(State(st): State<ApiState>) -> axum::response::Response {
 /// Live stream endpoint: broadcasts {"type":"alert"|"agent", ...} messages.
 /// One-way (server → browser): client disconnects are detected when a send
 /// fails; client messages are ignored.
-async fn ws(
-    State(st): State<ApiState>,
-    ws: WebSocketUpgrade,
-) -> axum::response::Response {
+#[utoipa::path(
+ get,
+ path = "/api/v1/ws",
+ tag = "system",
+ responses((status = 200, description = "websocket event stream (upgrade)")),
+)]
+async fn ws(State(st): State<ApiState>, ws: WebSocketUpgrade) -> axum::response::Response {
     ws.on_upgrade(move |mut socket| async move {
         let mut rx = st.ws_tx.subscribe();
         loop {
@@ -1010,20 +1345,35 @@ async fn ws(
     })
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/stats",
+ tag = "system",
+ responses((status = 200, description = "fleet statistics")),
+)]
 async fn stats(State(st): State<ApiState>) -> impl IntoResponse {
     let conn = match st.db.lock() {
         Ok(c) => c,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
+        }
     };
     match db::stats(&conn) {
         Ok(s) => Json(s).into_response(),
         Err(e) => {
             warn!("stats: {e}");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error":"db"}))).into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error":"db"})),
+            )
+                .into_response()
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // M5-2: embedded web UI (§4.9). One binary, no build step: the SPA is
@@ -1070,6 +1420,13 @@ async fn asset_favicon() -> axum::response::Response {
 /// Newest events across the fleet (dashboard ticker). Optional ?agent=
 /// narrows to one agent (then rows carry kind/ts_ms/payload only).
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/events",
+    tag = "system",
+    params(EventsQuery),
+    responses((status = 200, description = "fleet event stream window")),
+)]
 async fn events_fleet(
     State(st): State<ApiState>,
     Query(q): Query<EventsQuery>,
@@ -1115,6 +1472,12 @@ async fn events_fleet(
 /// and whether a fixed version exists ("fix available?" per §4.9 page 4).
 /// Reuses the same per-agent match cache as /cves/fleet, so repeated calls
 /// are cheap; only inventory changes force a re-match.
+#[utoipa::path(
+ get,
+ path = "/api/v1/cves/fleet_hits",
+ tag = "cves",
+ responses((status = 200, description = "per-agent CVE hit rollup")),
+)]
 async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response {
     let conn = match st.db.lock() {
         Ok(c) => c,
@@ -1129,10 +1492,10 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
     let suites = debsecan::stored_suites(&conn).unwrap_or_default();
     if suites.is_empty() {
         return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": "no feeds loaded; run `sentinel-server refresh-feeds`"})),
-        )
-            .into_response();
+ StatusCode::SERVICE_UNAVAILABLE,
+ Json(serde_json::json!({"error": "no feeds loaded; run `sentinel-server refresh-feeds`"})),
+ )
+ .into_response();
     }
     let mut cache = match st.cve_cache.lock() {
         Ok(c) => c,
@@ -1180,7 +1543,8 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
             }
         };
         for h in hits {
-            let g = groups.entry(h.cve.clone()).or_insert_with(|| serde_json::json!({
+            let g = groups.entry(h.cve.clone()).or_insert_with(|| {
+                serde_json::json!({
                 "cve": h.cve,
                 "urgency": h.urgency,
                 "fixed_version": null,
@@ -1188,27 +1552,35 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
                 "nvd_severity": null,
                 "agents": [],
                 "packages": [],
-            }));
+                })
+            });
             // Keep the highest CVSS score seen for this CVE.
             if let Some(score) = h.nvd_score {
                 let cur = g["nvd_score"].as_f64().unwrap_or(f64::MIN);
                 if score > cur {
                     g["nvd_score"] = serde_json::json!(score);
-                    g["nvd_severity"] = h.nvd_severity.clone().map(serde_json::Value::from).unwrap_or(serde_json::Value::Null);
+                    g["nvd_severity"] = h
+                        .nvd_severity
+                        .clone()
+                        .map(serde_json::Value::from)
+                        .unwrap_or(serde_json::Value::Null);
                 }
             }
             if g["fixed_version"].is_null() && !h.fixed_version.is_empty() {
                 g["fixed_version"] = serde_json::Value::String(h.fixed_version.clone());
             }
             let agents = g["agents"].as_array_mut().unwrap();
-            if !agents.iter().any(|x| x.as_str() == Some(a.agent_id.as_str())) {
+            if !agents
+                .iter()
+                .any(|x| x.as_str() == Some(a.agent_id.as_str()))
+            {
                 agents.push(serde_json::Value::String(a.agent_id.clone()));
             }
             let pkgs = g["packages"].as_array_mut().unwrap();
             let entry = serde_json::json!({
-                "package": h.binary_pkg,
-                "installed": h.installed,
-                "status": h.status,
+            "package": h.binary_pkg,
+            "installed": h.installed,
+            "status": h.status,
             });
             if !pkgs.contains(&entry) {
                 pkgs.push(entry);
@@ -1245,9 +1617,9 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
     });
 
     Json(serde_json::json!({
-        "cves": cves,
-        "agents_no_inventory": agents_no_inventory,
-        "suites": suites,
+    "cves": cves,
+    "agents_no_inventory": agents_no_inventory,
+    "suites": suites,
     }))
     .into_response()
 }
@@ -1256,7 +1628,7 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
 // M5-2: enrollment key management (the CLI `new-key` path, over the API).
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct NewKeyReq {
     #[serde(default = "default_key_uses")]
     pub uses: i64,
@@ -1266,6 +1638,12 @@ fn default_key_uses() -> i64 {
     1
 }
 
+#[utoipa::path(
+ get,
+ path = "/api/v1/enrollment_keys",
+ tag = "enrollment",
+ responses((status = 200, description = "enrollment keys")),
+)]
 async fn enrollment_keys_list(State(st): State<ApiState>) -> axum::response::Response {
     let conn = match st.db.lock() {
         Ok(c) => c,
@@ -1290,6 +1668,13 @@ async fn enrollment_keys_list(State(st): State<ApiState>) -> axum::response::Res
     }
 }
 
+#[utoipa::path(
+ post,
+ path = "/api/v1/enrollment_keys",
+ tag = "enrollment",
+ request_body(content = NewKeyReq, description = "uses (1..=1000)"),
+ responses((status = 200, description = "created key")),
+)]
 async fn enrollment_key_create(
     State(st): State<ApiState>,
     Json(body): Json<NewKeyReq>,
@@ -1329,6 +1714,15 @@ async fn enrollment_key_create(
     }
 }
 
+#[utoipa::path(
+ delete,
+ path = "/api/v1/enrollment_keys/{key}",
+ tag = "enrollment",
+ params(
+ ("key" = String, Path, description = "enrollment key"),
+ ),
+ responses((status = 200, description = "revoked")),
+)]
 async fn enrollment_key_revoke(
     State(st): State<ApiState>,
     Path(key): Path<String>,
@@ -1358,5 +1752,131 @@ async fn enrollment_key_revoke(
             )
                 .into_response()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAPI (PLAN §4.9: "clean JSON REST, documented via utoipa").
+// ---------------------------------------------------------------------------
+
+const DOCS_HTML: &str = r##"<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Sentinel API</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script>
+ window.onload = () => window.ui = SwaggerUIBundle({
+ url: "/api/v1/openapi.json",
+ dom_id: "#swagger-ui"
+ });
+  </script>
+</body>
+</html>
+"##;
+
+/// GET /api/v1/openapi.json — the generated OpenAPI 3 document.
+#[utoipa::path(
+ get,
+ path = "/api/v1/openapi.json",
+ tag = "docs",
+ responses((status = 200, description = "this document")),
+)]
+async fn openapi_json() -> axum::response::Response {
+    axum::response::Json(ApiDoc::openapi()).into_response()
+}
+
+/// GET /api/v1/docs — swagger-ui rendering of the spec (CDN assets).
+#[utoipa::path(
+ get,
+ path = "/api/v1/docs",
+ tag = "docs",
+ responses((status = 200, description = "swagger-ui rendering of the spec")),
+)]
+async fn docs_html() -> axum::response::Response {
+    axum::response::Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(axum::body::Body::from(DOCS_HTML))
+        .unwrap()
+}
+
+/// The whole REST surface as an OpenAPI 3 document. Every /api/v1 route
+/// except the embedded UI assets is documented; the spec itself and the
+/// swagger-ui page are public paths (scripts fetch them without a session).
+#[derive(utoipa::OpenApi)]
+#[openapi(
+ info(
+ title = "Sentinel API",
+ version = "0.1.0",
+ description = "REST surface of sentinel-server: events, alerts, CVEs, SCA, malware scans, active response, enrollment, auth. Session-cookie auth: POST /api/v1/auth/login first; health, enroll, auth/*, openapi.json and docs are public."
+ ),
+ tags(
+ (name = "system", description = "health, stats, search, websocket stream"),
+ (name = "agents", description = "agent list, events, inventory"),
+ (name = "cves", description = "debsecan/NVD advisory feeds and fleet CVE view"),
+ (name = "alerts", description = "alert list, ack, suppress, clear-state"),
+ (name = "sca", description = "security configuration assessment fleet view"),
+ (name = "malware", description = "YARA/ClamAV scan results"),
+ (name = "active_response", description = "push scripts to live agents + execution log"),
+ (name = "enrollment", description = "agent enrollment and enrollment keys"),
+ (name = "auth", description = "session login/logout/me"),
+ (name = "rules", description = "loaded decoder/rule sets"),
+ (name = "docs", description = "this spec and its renderer")
+ ),
+ paths(
+ health, stats, events_fleet, search, ws,
+ agents, agent_events, agent_inventory,
+ agent_cves, cves_fleet, cves_fleet_hits,
+ alerts, alert_ack, alert_suppress, alert_clear_state,
+ sca_fleet, sca_agent,
+ malware_scans,
+ active_response, active_response_log,
+ get_rules,
+ enroll, enrollment_keys_list, enrollment_key_create, enrollment_key_revoke,
+ auth_login, auth_logout, auth_me,
+ openapi_json, docs_html
+ ),
+ components(schemas(
+ sentinel_common::EnrollRequest,
+ sentinel_common::EnrollResponse,
+ LoginReq,
+ SuppressReq,
+ ActiveResponseRequest,
+ NewKeyReq
+ ))
+)]
+pub struct ApiDoc;
+
+#[cfg(test)]
+mod openapi_tests {
+    use utoipa::OpenApi as _;
+
+    #[test]
+    fn spec_covers_the_full_surface() {
+        let json = serde_json::to_string(&super::ApiDoc::openapi()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let paths = v["paths"].as_object().unwrap();
+        for p in [
+            "/api/v1/health",
+            "/api/v1/enroll",
+            "/api/v1/agents/{id}/cves",
+            "/api/v1/cves/fleet_hits",
+            "/api/v1/alerts/{id}/suppress",
+            "/api/v1/sca/{id}",
+            "/api/v1/active_response/log",
+            "/api/v1/malware/scans",
+            "/api/v1/enrollment_keys/{key}",
+            "/api/v1/auth/login",
+            "/api/v1/stats",
+            "/api/v1/openapi.json",
+            "/api/v1/docs",
+        ] {
+            assert!(paths.contains_key(p), "missing path {p}");
+        }
+        assert!(paths.len() >= 28, "only {} paths documented", paths.len());
     }
 }

@@ -89,6 +89,8 @@ same decoders match. Resume across restarts is gap-free via a cursor file
 - `GET  /api/v1/malware/scans`           yara-x scan verdicts
 - `POST /api/v1/active_response` / `GET /api/v1/active_response/log`
 - `GET  /api/v1/stats`
+- `GET  /api/v1/openapi.json`           OpenAPI 3.0 spec (utoipa) — public
+- `GET  /api/v1/docs`                   Swagger UI for the spec — public
 - `POST /api/v1/auth/login` / `auth/logout`, `GET auth/me`
                                    argon2id sessions + RBAC; with no password
                                    hashes configured the API stays open
@@ -105,7 +107,7 @@ startup and refuses to start on errors; `check-rules` does the same offline.
 
 ## Tests & gates
 
-    cargo test                     # 132 unit tests
+    cargo test                     # 133 unit tests
 
 Milestone e2e scripts (self-contained PKI/config/workdir per run):
 

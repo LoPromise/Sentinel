@@ -115,6 +115,8 @@ pub fn is_public_path(path: &str) -> bool {
             | "/api/v1/auth/logout"
             | "/api/v1/auth/me"
             | "/api/v1/enroll"
+            | "/api/v1/openapi.json"
+            | "/api/v1/docs"
     )
 }
 
@@ -228,6 +230,8 @@ mod tests {
         assert!(is_public_path("/api/v1/health"));
         assert!(is_public_path("/api/v1/auth/login"));
         assert!(is_public_path("/api/v1/enroll"));
+        assert!(is_public_path("/api/v1/openapi.json"));
+        assert!(is_public_path("/api/v1/docs"));
         assert!(!is_public_path("/api/v1/agents"));
         assert!(!is_public_path("/api/v1/alerts"));
         assert!(!is_public_path("/api/v1/active_response"));

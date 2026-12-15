@@ -51,6 +51,7 @@ yara-x = "1.25.0"
 rumqttc = { version = "0.25", default-features = false }
 serde_yaml = "0.9.34"
 
+utoipa = "4"
 # --- M5-4 packaging: Debian package (cargo deb --release) -----------------
 [package.metadata.deb]
 maintainer = "Sentinel <sentinel@localhost>"

@@ -81,7 +81,7 @@ pub enum ServerMsg {
 }
 
 /// Enrollment request: agent proves it holds a valid one-time enrollment key.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EnrollRequest {
     pub enrollment_key: String,
     pub hostname: String,
@@ -186,7 +186,7 @@ pub struct ActiveResponseAudit {
 }
 
 /// Enrollment response: issued identity material (client cert + key) for mTLS.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EnrollResponse {
     pub ok: bool,
     pub agent_id: Option<String>,
