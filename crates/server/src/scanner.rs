@@ -1,10 +1,14 @@
 //! M3 malware detection — server-side scanner service (PLAN.md §4.5).
 //!
-//! Two deterministic detectors, both pure Rust (no libyara C, no ClamAV):
+//! Two deterministic detectors:
 //!
-//! 1. **YARA** via [`yara_x`] (VirusTotal's Rust rewrite). Rules are loaded from
-//!    `<data_dir>/malware/*.yar` and compiled once at startup; scanning is
-//!    per-file with a hard timeout so a pathological rule can't wedge the box.
+//! 1. **YARA** via [`yara_x`] (VirusTotal's Rust rewrite). Rules are loaded
+//!    from `<data_dir>/malware/*.yar` and compiled once at startup; scanning
+//!    is per-file with a hard timeout so a pathological rule can't wedge the
+//!    box. G3 (PLAN.md §7): a rare rule yara-x rejects (e.g. `entrypoint`,
+//!    base64 string modifiers) can fall back to **libyara 4.5.5** — the
+//!    `libyara` cargo feature builds it from source via yara-sys (vendored,
+//!    no system libyara, no bindgen). See [`ScanEngine`].
 //! 2. **IOC matching** via `aho-corasick`: server-pushed indicator lists of
 //!    sha256 hashes and literal strings from `<data_dir>/malware/iocs.toml`.
 //!
@@ -12,13 +16,60 @@
 //! over the existing mTLS NDJSON channel and gets a verdict back.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aho_corasick::AhoCorasick;
+#[cfg(not(feature = "libyara"))]
+use anyhow::bail; // hard error when `libyara` engine is asked without the feature
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
+
+/// Which YARA engine compiles + scans the rule files (G3, PLAN.md §7).
+///
+/// * [`ScanEngine::Auto`] (default) — compile each file with yara-x; a file
+///   yara-x rejects is routed to the libyara fallback engine (warns at load;
+///   without the `libyara` build feature the rejection stays a hard error,
+///   with a hint to enable the feature).
+/// * [`ScanEngine::YaraX`] — yara-x only; any rejected file is a hard error
+///   (the pre-G3 behaviour).
+/// * [`ScanEngine::LibYara`] — everything through libyara (requires the
+///   `libyara` build feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanEngine {
+    #[default]
+    Auto,
+    YaraX,
+    LibYara,
+}
+
+impl ScanEngine {
+    /// Parse a config/CLI value (case-insensitive; `yara_x` accepted too).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "yara-x" | "yara_x" | "yarax" => Some(Self::YaraX),
+            "libyara" | "lib_yara" => Some(Self::LibYara),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::YaraX => "yara-x",
+            Self::LibYara => "libyara",
+        }
+    }
+}
+
+impl fmt::Display for ScanEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// One detection on a scanned file.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -53,10 +104,17 @@ struct IocString {
 }
 
 /// Compiled YARA rules + IOC tables. Cheap to clone behind an `Arc`; the
-/// underlying `yara_x::Rules` is Send+Sync and shared across scan tasks.
+/// underlying rule sets are Send+Sync and shared across scan tasks.
 pub struct YaraScanner {
+    /// yara-x engine (empty when `engine == libyara`).
     rules: Arc<yara_x::Rules>,
+    /// libyara fallback engine (feature `libyara`): holds the rules yara-x
+    /// could not compile (`Auto`) or everything (`LibYara`).
+    #[cfg(feature = "libyara")]
+    libyara_rules: Option<Arc<yara::Rules>>,
     rule_count: usize,
+    /// Rules on the libyara fallback engine (0 without the feature).
+    libyara_rule_count: usize,
     /// sha256 (hex, lower) -> IOC label
     hash_map: HashMap<String, String>,
     /// Literal-string IOC automaton (None when the list is empty).
@@ -66,44 +124,85 @@ pub struct YaraScanner {
 }
 
 impl YaraScanner {
-    /// Load `*.yar` rules and `iocs.toml` from `dir`. A missing directory is
-    /// fine (no rules, no IOCs); a malformed rule file is a hard error so a
-    /// typo never silently disables detection.
+    /// Load `*.yar` rules and `iocs.toml` from `dir` with the default engine
+    /// ([`ScanEngine::Auto`]).
+    #[allow(dead_code)] // convenience wrapper; the binary resolves the engine explicitly
     pub fn load(dir: &Path) -> Result<Self> {
-        let mut sources: Vec<(String, String)> = Vec::new(); // (filename, source)
-        if dir.is_dir() {
-            let mut entries: Vec<_> = std::fs::read_dir(dir)
-                .with_context(|| format!("reading malware dir {}", dir.display()))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            entries.sort_by_key(|e| e.file_name());
-            for e in entries {
-                let path = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if path.is_file() && name.ends_with(".yar") {
-                    let src = std::fs::read_to_string(&path)
-                        .with_context(|| format!("reading {}", path.display()))?;
-                    sources.push((name, src));
-                }
-            }
+        Self::load_with_engine(dir, ScanEngine::Auto)
+    }
+
+    /// Load `*.yar` rules and `iocs.toml` from `dir` under an explicit engine.
+    /// A missing directory is fine (no rules, no IOCs); a malformed rule file
+    /// is a hard error so a typo never silently disables detection — except
+    /// per-file under `Auto` with the `libyara` feature, where a yara-x
+    /// rejection routes that one file to the fallback engine.
+    pub fn load_with_engine(dir: &Path, engine: ScanEngine) -> Result<Self> {
+        // --- rule sources ---
+        let sources = collect_yara_sources(dir)?;
+
+        // --- engine dispatch ---
+        #[cfg(feature = "libyara")]
+        let mut libyara_rule_count = 0usize;
+        #[cfg(not(feature = "libyara"))]
+        let libyara_rule_count = 0usize;
+        #[cfg(feature = "libyara")]
+        let mut libyara_rules: Option<Arc<yara::Rules>> = None;
+        #[cfg(not(feature = "libyara"))]
+        if engine == ScanEngine::LibYara {
+            bail!(
+                "scan engine `libyara` requires the `libyara` build feature \
+                 (cargo build -p sentinel-server --features libyara)"
+            );
         }
 
         let rules = if sources.is_empty() {
-            // An empty rule set is valid; yara-x compiles it to a no-op.
+            // An empty rule set is valid; both engines compile it to a no-op.
+            yara_x::Compiler::new().build()
+        } else if engine == ScanEngine::LibYara {
+            #[cfg(feature = "libyara")]
+            {
+                let lr = libyara_compile(&sources)?;
+                libyara_rule_count = lr.get_rules().len();
+                libyara_rules = Some(Arc::new(lr));
+            }
+            // yara-x stays empty in libyara mode.
             yara_x::Compiler::new().build()
         } else {
-            // Compile each file through one Compiler so error messages name
-            // the offending file; build() yields an owned, Send+Sync Rules.
             let mut compiler = yara_x::Compiler::new();
+            #[cfg(feature = "libyara")]
+            let mut fallback_sources: Vec<(String, String)> = Vec::new();
             for (name, src) in &sources {
-                compiler
-                    .add_source(src.as_str())
-                    .with_context(|| format!("compiling yara rules from {name}"))?;
+                if let Err(e) = compiler.add_source(src.as_str()) {
+                    if engine == ScanEngine::YaraX {
+                        return Err(anyhow::Error::new(e)).with_context(|| {
+                            format!("compiling yara rules from {name}")
+                        });
+                    }
+                    // Auto: this one file needs the fallback engine.
+                    tracing::warn!("yara-x cannot compile {name} ({e}); routing to libyara fallback");
+                    #[cfg(feature = "libyara")]
+                    fallback_sources.push((name.clone(), src.clone()));
+                    #[cfg(not(feature = "libyara"))]
+                    return Err(anyhow::Error::new(e)).with_context(|| {
+                        format!(
+                            "compiling yara rules from {name} \
+                             (rebuild with --features libyara for the fallback engine)"
+                        )
+                    });
+                }
             }
+            #[cfg(feature = "libyara")]
+            if !fallback_sources.is_empty() {
+                let lr = libyara_compile(&fallback_sources)?;
+                libyara_rule_count = lr.get_rules().len();
+                libyara_rules = Some(Arc::new(lr));
+            }
+            // build() is infallible; sources add_source() rejected are excluded.
             compiler.build()
         };
-        let rule_count = rules.iter().count();
+        let rule_count = rules.iter().count() + libyara_rule_count;
 
-        // IOCs (optional).
+        // --- IOCs (optional, engine-independent) ---
         let mut hash_map = HashMap::new();
         let mut string_labels: Vec<String> = Vec::new();
         let mut patterns: Vec<String> = Vec::new();
@@ -137,16 +236,24 @@ impl YaraScanner {
 
         Ok(Self {
             rules: Arc::new(rules),
+            #[cfg(feature = "libyara")]
+            libyara_rules,
             rule_count,
+            libyara_rule_count,
             hash_map,
             string_ac,
             string_labels,
         })
     }
 
-    /// Number of compiled YARA rules (for logging / /stats).
+    /// Number of compiled YARA rules across both engines (logging / /stats).
     pub fn rule_count(&self) -> usize {
         self.rule_count
+    }
+
+    /// Number of rules on the libyara fallback engine (0 without the feature).
+    pub fn libyara_rule_count(&self) -> usize {
+        self.libyara_rule_count
     }
 
     /// Number of IOC hash entries.
@@ -196,7 +303,7 @@ impl YaraScanner {
             }
         }
 
-        // 3. YARA.
+        // 3. YARA (yara-x engine).
         let mut scanner = yara_x::Scanner::new(&self.rules);
         scanner.set_timeout(Duration::from_secs(10));
         scanner.fast_scan(true);
@@ -234,8 +341,82 @@ impl YaraScanner {
             }
         }
 
+        // 4. libyara fallback engine (only holds rules yara-x rejected, or
+        //    everything in `libyara` engine mode).
+        #[cfg(feature = "libyara")]
+        if let Some(lr) = &self.libyara_rules {
+            match lr.scanner() {
+                Ok(mut sc) => {
+                    sc.set_timeout(10); // seconds
+                    match sc.scan_mem(data) {
+                        Ok(matched) => {
+                            for r in matched {
+                                let id = r.identifier.to_string();
+                                let description = r
+                                    .metadatas
+                                    .iter()
+                                    .find_map(|m| {
+                                        (m.identifier == "description").then(|| match &m.value {
+                                            yara::MetadataValue::String(s) => s.to_string(),
+                                            yara::MetadataValue::Integer(i) => i.to_string(),
+                                            yara::MetadataValue::Boolean(b) => b.to_string(),
+                                        })
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| format!("yara rule {id} matched"));
+                                hits.push(ScanHit {
+                                    kind: "yara",
+                                    rule: id,
+                                    description,
+                                });
+                            }
+                        }
+                        Err(e) => tracing::warn!("libyara scan failed: {e}"),
+                    }
+                }
+                Err(e) => tracing::warn!("libyara scanner init failed: {e}"),
+            }
+        }
+        #[cfg(not(feature = "libyara"))]
+        debug_assert!(self.libyara_rule_count == 0);
+
         hits
     }
+}
+
+/// Read `<dir>/*.yar` (sorted by filename) into `(filename, source)` pairs.
+/// A missing directory is fine (no rules).
+fn collect_yara_sources(dir: &Path) -> Result<Vec<(String, String)>> {
+    let mut sources: Vec<(String, String)> = Vec::new();
+    if dir.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .with_context(|| format!("reading malware dir {}", dir.display()))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if path.is_file() && name.ends_with(".yar") {
+                let src = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                sources.push((name, src));
+            }
+        }
+    }
+    Ok(sources)
+}
+
+/// Compile rule sources with libyara (feature `libyara`). One compiler for
+/// the whole set; per-file errors name the offending file.
+#[cfg(feature = "libyara")]
+fn libyara_compile(sources: &[(String, String)]) -> Result<yara::Rules> {
+    let mut compiler = yara::Compiler::new().context("initializing libyara")?;
+    for (name, src) in sources {
+        compiler = compiler
+            .add_rules_str(src)
+            .with_context(|| format!("libyara: compiling {name}"))?;
+    }
+    compiler.compile_rules().context("libyara: compiling rules")
 }
 
 #[cfg(test)]
@@ -328,5 +509,108 @@ label = "c2-domain"
             YaraScanner::sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn engine_parse() {
+        assert_eq!(ScanEngine::parse("auto"), Some(ScanEngine::Auto));
+        assert_eq!(ScanEngine::parse("YARA-X"), Some(ScanEngine::YaraX));
+        assert_eq!(ScanEngine::parse("yara_x"), Some(ScanEngine::YaraX));
+        assert_eq!(ScanEngine::parse(" libyara "), Some(ScanEngine::LibYara));
+        assert_eq!(ScanEngine::parse("clamav"), None);
+        assert_eq!(ScanEngine::default(), ScanEngine::Auto);
+        assert_eq!(ScanEngine::LibYara.to_string(), "libyara");
+    }
+
+    #[cfg(feature = "libyara")]
+    mod libyara_tests {
+        use super::*;
+
+        /// A rule yara-x rejects but libyara accepts: the base64 string
+        /// modifier on a 1-byte string (yara-x 1.25: error E024 "invalid
+        /// pattern"; 3+ byte strings compile fine — a yara-x quirk).
+        /// libyara accepts it; base64("x") = "eA==".
+        const B64_YAR: &str = r#"rule b64probe {
+    meta:
+        description = "base64-modifier probe (yara-x rejects 1-byte, libyara accepts)"
+    strings:
+        $a = "x" base64
+    condition:
+        $a
+}
+"#;
+
+        #[test]
+        fn libyara_engine_hits_eicar() {
+            let dir = tmpdir("ly-eicar");
+            std::fs::write(
+                dir.join("eicar.yar"),
+                r#"rule EICAR_Antivirus_Test_File {
+    strings:
+        $eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    condition:
+        $eicar
+}"#,
+            )
+            .unwrap();
+            let sc = YaraScanner::load_with_engine(&dir, ScanEngine::LibYara).unwrap();
+            assert_eq!(sc.rule_count(), 1);
+            assert_eq!(sc.libyara_rule_count(), 1);
+            let hits = sc.scan(EICAR.as_bytes(), "deadbeef");
+            assert_eq!(hits.len(), 1, "expected one hit: {hits:?}");
+            assert_eq!(hits[0].rule, "EICAR_Antivirus_Test_File");
+            assert!(sc.scan(b"innocent", "0".repeat(64).as_str()).is_empty());
+        }
+
+        #[test]
+        fn auto_mode_falls_back_for_unsupported_rule() {
+            let dir = tmpdir("ly-fallback");
+            let eicar_esc = EICAR.replace('\\', "\\\\"); // YARA string-literal escape
+            std::fs::write(
+                dir.join("eicar.yar"),
+                format!(
+                    "rule EICAR_Antivirus_Test_File {{\n    strings:\n        $eicar = \"{eicar_esc}\"\n    condition:\n        $eicar\n}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(dir.join("b64.yar"), B64_YAR).unwrap();
+            let sc = YaraScanner::load_with_engine(&dir, ScanEngine::Auto).unwrap();
+            // Both rules present: one per engine.
+            assert_eq!(sc.rule_count(), 2);
+            assert_eq!(sc.libyara_rule_count(), 1);
+            // yara-x engine hit.
+            let hits = sc.scan(EICAR.as_bytes(), "deadbeef");
+            assert!(
+                hits.iter().any(|h| h.rule == "EICAR_Antivirus_Test_File"),
+                "missing yara-x hit: {hits:?}"
+            );
+            // libyara fallback hit (base64 of "x" = "eA==").
+            let hits = sc.scan(b"prefix eA== suffix", "cafe");
+            assert_eq!(hits.len(), 1, "expected one fallback hit: {hits:?}");
+            assert_eq!(hits[0].rule, "b64probe");
+            assert_eq!(hits[0].kind, "yara");
+        }
+
+        #[test]
+        fn entrypoint_rule_compiles_via_fallback() {
+            // `entrypoint` is rejected by yara-x (E017) but valid YARA.
+            let dir = tmpdir("ly-entrypoint");
+            std::fs::write(
+                dir.join("ent.yar"),
+                "rule ent_probe {\n    strings:\n        $a = \"MZ\"\n    condition:\n        $a at entrypoint\n}\n",
+            )
+            .unwrap();
+            let sc = YaraScanner::load_with_engine(&dir, ScanEngine::Auto).unwrap();
+            assert_eq!(sc.rule_count(), 1);
+            assert_eq!(sc.libyara_rule_count(), 1);
+        }
+
+        #[test]
+        fn malformed_file_is_hard_error_even_with_fallback() {
+            // yara-x rejects it AND libyara rejects it => hard error.
+            let dir = tmpdir("ly-bad");
+            std::fs::write(dir.join("broken.yar"), "rule X { strings: $a = condition:").unwrap();
+            assert!(YaraScanner::load_with_engine(&dir, ScanEngine::Auto).is_err());
+        }
     }
 }

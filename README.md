@@ -22,6 +22,8 @@ no Elasticsearch/OpenSearch, no LLMs. See ../PLAN.md for the full design.
 
     cargo build            # debug
     cargo build --release  # release (what the RAM gates measure)
+    cargo build --features sentinel-server/libyara
+                           # + libyara fallback scan engine (G3)
 
 ## Packaging
 
@@ -86,7 +88,8 @@ same decoders match. Resume across restarts is gap-free via a cursor file
 - `GET  /api/v1/search?q=...&agent=&limit=N`   FTS5 full-text search over events
 - `GET  /api/v1/rules`                   loaded decoders + rules
 - `GET  /api/v1/sca` / `GET /api/v1/sca/{id}`   SCA fleet + per-agent results
-- `GET  /api/v1/malware/scans`           yara-x scan verdicts
+- `GET  /api/v1/malware/scans`           YARA scan verdicts (yara-x, optional
+                                         libyara fallback engine)
 - `POST /api/v1/active_response` / `GET /api/v1/active_response/log`
 - `GET  /api/v1/stats`
 - `GET  /api/v1/openapi.json`           OpenAPI 3.0 spec (utoipa) — public
@@ -105,9 +108,28 @@ same decoders match. Resume across restarts is gap-free via a cursor file
 MITRE technique ids, dedup window). The server validates the rule set at
 startup and refuses to start on errors; `check-rules` does the same offline.
 
+## YARA scan engines (G3)
+
+Malware scanning is yara-x (pure Rust) by default. `[malware] scan_engine`
+selects `auto` (default), `yara-x`, or `libyara`; `run --scan-engine`
+overrides. In `auto` every `malware/*.yar` file is compiled by yara-x and
+any file yara-x rejects is routed to a bundled libyara fallback — the two
+known gaps are the `entrypoint` keyword (yara-x E017) and the `base64`
+string modifier on 1–2 byte strings (E024; 3+ bytes compile). A file that
+fails in BOTH engines is a hard startup error.
+
+The fallback ships behind the optional `libyara` build feature (default
+builds stay pure Rust; without the feature, auto-mode falls back to a hard
+error naming the feature). yara-sys 0.32.0 vendors libyara 4.5.5, whose PE
+authenticode parser predates OpenSSL 4's opaque `ASN1_STRING` — the vendored
+build is patched in `vendor/yara-sys` (three files from yara 4.5.8; see its
+PATCHES.md).
+
 ## Tests & gates
 
-    cargo test                     # 133 unit tests
+    cargo test                     # 134 unit tests
+    cargo test --features sentinel-server/libyara
+                                   # 138 unit tests (+4 fallback-engine)
 
 Milestone e2e scripts (self-contained PKI/config/workdir per run):
 

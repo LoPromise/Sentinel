@@ -14,6 +14,11 @@ path = "src/main.rs"
 # Build with `cargo build -p sentinel-server --features dhat`; the server
 # dumps dhat-heap.json into its CWD on a clean (ctrl_c) shutdown.
 dhat = ["dep:dhat"]
+# G3 (PLAN.md §7): libyara fallback engine for YARA rules yara-x rejects
+# (e.g. `entrypoint`, base64 string modifiers). Builds libyara 4.5.5 from
+# source via yara-sys (vendored + pre-generated bindings, no bindgen, no
+# system libyara needed). Default off: the plain build stays pure Rust.
+libyara = ["dep:yara"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -46,6 +51,11 @@ ureq = "3.1"
 uuid = { version = "1.29.3", features = ["v4"] }
 x509-parser = "0.18.1"
 yara-x = "1.25.0"
+# G3: libyara fallback engine (feature-gated). `vendored` builds libyara
+# 4.5.5 from the source shipped inside yara-sys; `bundled-4_5_5` supplies
+# pre-generated FFI bindings for the target (no bindgen/libclang needed).
+# module-hash adds the hash module (crypto is enabled via OpenSSL headers).
+yara = { version = "0.32", default-features = false, features = ["vendored", "bundled-4_5_5", "module-hash"], optional = true }
 # M5-3 notifications: plain-TCP MQTT client only (no TLS features — the
 # legacy rustls stack stays out of the dependency tree).
 rumqttc = { version = "0.25", default-features = false }

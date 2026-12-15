@@ -11,3 +11,14 @@ license = "MIT"
 opt-level = 2
 lto = true
 strip = true
+
+# G3: yara-sys 0.32.0 vendors libyara 4.5.5, whose PE authenticode parser
+# accesses ASN1_STRING members directly — OpenSSL 4 made that struct opaque
+# (fixed upstream in yara 4.5.8), so the vendored build fails against
+# system OpenSSL 4.x. vendor/yara-sys is a byte-identical copy of yara-sys
+# 0.32.0 with the three authenticode-parser files replaced by their
+# v4.5.8 versions (ASN1_STRING_length / ASN1_STRING_get0_data accessors).
+# See vendor/yara-sys/PATCHES.md. Drop this patch when yara-sys vendors
+# yara >= 4.5.8.
+[patch.crates-io]
+yara-sys = { path = "vendor/yara-sys" }

@@ -14,6 +14,18 @@ api_listen = "0.0.0.0:9443"
 # or IP agents will use to reach this server BEFORE enrolling them.
 server_names = ["localhost"]
 
+# --- G3: YARA scan engine --------------------------------------------------
+# How the malware scanner compiles the .yar rules in <data_dir>/malware:
+#   auto     = yara-x primary; files it cannot compile (e.g. `entrypoint`
+#              keyword, 1-byte `base64` modifier) fall back to libyara.
+#              Requires a build with --features libyara.
+#   yara-x   = pure Rust only; incompatible rules are a hard error.
+#   libyara  = everything through libyara (requires --features libyara).
+# The `run --scan-engine <ENGINE>` CLI flag overrides this. Default: auto.
+#
+# [malware]
+# scan_engine = "auto"
+
 # --- M5-1 authentication -------------------------------------------------
 # DISABLED by default: with no password hashes configured the API runs in
 # first-run OPEN mode (anyone on the network can administer). Only sensible

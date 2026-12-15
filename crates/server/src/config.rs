@@ -30,6 +30,28 @@ pub struct ServerConfig {
     /// M6 retention (§4.6): age-based sweeps + WAL checkpointing.
     #[serde(default)]
     pub retention: RetentionConfig,
+    /// M3/G3 malware scanner knobs (engine selection etc.).
+    #[serde(default)]
+    pub malware: MalwareConfig,
+}
+
+/// M3/G3 malware scanner settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MalwareConfig {
+    /// YARA engine: `auto` (yara-x, files it rejects fall back to libyara),
+    /// `yara-x` (hard error on incompatible rules), or `libyara` (everything
+    /// through libyara). Overridden by `run --scan-engine`. Requires the
+    /// `libyara` build feature for anything but `auto`/`yara-x`.
+    pub scan_engine: String,
+}
+
+impl Default for MalwareConfig {
+    fn default() -> Self {
+        Self {
+            scan_engine: "auto".to_string(),
+        }
+    }
 }
 
 /// M5 auth (PLAN.md §4.9): single admin + optional read-only viewer.
@@ -74,6 +96,7 @@ impl Default for ServerConfig {
             auth: AuthConfig::default(),
             notifications: NotificationsConfig::default(),
             retention: RetentionConfig::default(),
+            malware: MalwareConfig::default(),
         }
     }
 }

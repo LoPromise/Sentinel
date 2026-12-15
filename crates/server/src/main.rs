@@ -99,6 +99,11 @@ enum Cmd {
         data_dir: Option<PathBuf>,
         #[arg(long)]
         agent_listen: Option<String>,
+        /// YARA scan engine: auto | yara-x | libyara (default: [malware]
+        /// scan_engine from the config, else auto). Needs the `libyara`
+        /// build feature for anything but yara-x.
+        #[arg(long, value_name = "ENGINE")]
+        scan_engine: Option<String>,
         #[arg(long)]
         api_listen: Option<String>,
     },
@@ -187,8 +192,8 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Run { config, data_dir, agent_listen, api_listen } => {
-            run(config, data_dir, agent_listen, api_listen).await
+        Cmd::Run { config, data_dir, agent_listen, api_listen, scan_engine } => {
+            run(config, data_dir, agent_listen, api_listen, scan_engine).await
         }
         Cmd::NewKey { config, data_dir, uses } => new_key(config, data_dir, uses),
         Cmd::CheckRules { rules_dir, config, data_dir } => check_rules(rules_dir, config, data_dir),
@@ -249,6 +254,7 @@ async fn run(
     data_dir: Option<PathBuf>,
     agent_listen: Option<String>,
     api_listen: Option<String>,
+    scan_engine: Option<String>,
 ) -> Result<()> {
     // M6 leak check: start heap profiling. The guard dumps dhat-heap.json
     // (every allocation still live at that moment) when run() returns —
@@ -283,16 +289,46 @@ async fn run(
     // --- M3: malware dir (YARA rules + IOCs, installed defaults on first run) ---
     let malware_dir = cfg.data_dir.join("malware");
     install_default_malware(&malware_dir)?;
+    // G3: scan engine — CLI flag wins over [malware] scan_engine (which
+    // falls back to auto with a warning when unparseable).
+    let engine = match scan_engine.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => scanner::ScanEngine::parse(s).with_context(|| {
+            format!("unknown scan engine {s:?} (auto | yara-x | libyara)")
+        })?,
+        _ => match scanner::ScanEngine::parse(&cfg.malware.scan_engine) {
+            Some(e) => e,
+            None => {
+                tracing::warn!(
+                    "unknown [malware] scan_engine {:?} — using auto",
+                    cfg.malware.scan_engine
+                );
+                scanner::ScanEngine::Auto
+            }
+        },
+    };
     let scanner = Arc::new(
-        scanner::YaraScanner::load(&malware_dir)
+        scanner::YaraScanner::load_with_engine(&malware_dir, engine)
             .context("loading YARA rules / IOC lists (fix the files or check malware/)")?,
     );
     info!(
-        "malware dir {} ({} yara rules, {} ioc hashes)",
+        "malware dir {} (scan engine {}, {} yara rules, {} ioc hashes)",
         malware_dir.display(),
+        engine,
         scanner.rule_count(),
         scanner.ioc_hash_count()
     );
+    if scanner.libyara_rule_count() > 0 {
+        match engine {
+            scanner::ScanEngine::LibYara => info!(
+                "libyara engine active: {} rule(s)",
+                scanner.libyara_rule_count()
+            ),
+            _ => info!(
+                "libyara fallback engine active: {} rule(s) routed away from yara-x",
+                scanner.libyara_rule_count()
+            ),
+        }
+    }
 
     // --- M4: SCA policies (YAML, installed defaults on first run). Bad
     // policy files are warned about and skipped by sca::load_policies. ---
