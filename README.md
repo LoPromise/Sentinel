@@ -32,8 +32,10 @@ no Elasticsearch/OpenSearch, no LLMs. See ../PLAN.md for the full design.
     cargo generate-rpm              # .rpm equivalents (release profile by default)
 
 Packaging assets live under `packaging/` (systemd units, example configs,
-maintainer scripts); see `docs/install.md`, `docs/rule-authoring.md` and
-`docs/migration-from-wazuh.md`. Package sanity gate: `scripts/package-test.sh`.
+maintainer scripts); see `docs/install.md`, `docs/rule-authoring.md`,
+`docs/migration-from-wazuh.md` and `docs/support-matrix.md` (cross-compiled
+musl targets, libyara-on-musl notes). Package sanity gate:
+`scripts/package-test.sh`.
 
 ## Run
 
