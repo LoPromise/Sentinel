@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -1285,9 +1285,50 @@ pub fn ar_log(conn: &Connection, agent_id: Option<&str>, limit: i64) -> Result<V
     Ok(rows)
 }
 
+/// M7 ops: snapshot a database file to `dest` as a compacted single file
+/// (SQLite `VACUUM INTO`). Safe while the server runs: the source is
+/// opened as a second connection (WAL readers don't block writers), and
+/// the snapshot is transactionally consistent — WAL contents included,
+/// no sidecar files. `dest` must not exist yet.
+pub fn backup(src_db: &Path, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        bail!("backup destination already exists: {}", dest.display());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let dest_str = dest.to_str().context("backup destination is not valid UTF-8")?;
+    let conn = open(src_db)?;
+    conn.execute("VACUUM INTO ?1", params![dest_str])
+        .with_context(|| format!("VACUUM INTO {}", dest.display()))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_vacuum_into_snapshot() {
+        let dir = std::env::temp_dir().join(format!("sentinel-dbtest-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("sentinel.db");
+        {
+            let mut conn = open(&db_path).unwrap();
+            for i in 0..201 {
+                insert_enrollment_key(&mut conn, &format!("k{i}"), 1).unwrap();
+            }
+        }
+        let dest = dir.join("backup.db");
+        backup(&db_path, &dest).unwrap();
+        let conn = open(&dest).unwrap();
+        assert_eq!(list_enrollment_keys(&conn).unwrap().len(), 201);
+        // second backup onto the same destination is refused
+        assert!(backup(&db_path, &dest).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn schema_and_key_flow() {

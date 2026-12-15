@@ -64,6 +64,23 @@ pub struct AgentConfig {
     /// Default: "active_response.log" in the working directory.
     #[serde(default)]
     pub ar_audit_path: Option<String>,
+    /// M7: journald log source — follow the systemd journal via
+    /// `journalctl -f -o json` and ship entries through the same "log"
+    /// event path as file tailing. Each entry is rebuilt syslog-style
+    /// ("identifier[pid]: message") so the existing decoders match
+    /// unchanged. Off by default: journald-only hosts (no rsyslog, no
+    /// /var/log/auth.log) enable this; rsyslog hosts keep using log_files.
+    #[serde(default)]
+    pub journald_enabled: bool,
+    /// Units to follow (`journalctl -u` per entry). Empty = follow
+    /// everything the journal carries.
+    #[serde(default)]
+    pub journald_units: Vec<String>,
+    /// Cursor file for gap-free resume across agent restarts
+    /// (`journalctl --cursor-file`). Default: "journal.cursor" in the
+    /// working directory (/var/lib/sentinel under systemd).
+    #[serde(default = "default_journald_cursor")]
+    pub journald_cursor: String,
 }
 
 impl Default for AgentConfig {
@@ -91,6 +108,9 @@ impl Default for AgentConfig {
             ar_max_per_hour: 10,
             ar_allowlist_path: None,
             ar_audit_path: None,
+            journald_enabled: false,
+            journald_units: Vec::new(),
+            journald_cursor: default_journald_cursor(),
         }
     }
 }
@@ -126,6 +146,10 @@ impl AgentConfig {
         rustls::pki_types::ServerName::try_from(name)
             .map_err(|e| anyhow::anyhow!("invalid server name '{shown}': {e}"))
     }
+}
+
+fn default_journald_cursor() -> String {
+    "journal.cursor".to_string()
 }
 
 /// Extract the host part of "host:port" / "[v6]:port".

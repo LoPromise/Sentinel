@@ -169,6 +169,17 @@ enum Cmd {
     /// [auth] section. Reads the password from a TTY prompt, or from stdin
     /// when piped (`printf '%s' "$pw" | sentinel-server hash-password`).
     HashPassword,
+    /// Snapshot the events DB to a new file (SQLite VACUUM INTO): safe
+    /// against a running server, compacted, no WAL sidecar. The
+    /// destination must not exist yet.
+    Backup {
+        /// Destination file, e.g. /var/backups/sentinel-$(date +%F).db
+        dest: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -188,6 +199,7 @@ async fn main() -> Result<()> {
             cves_cmd(config, data_dir, agent_id, dpkg_status, suites)
         }
         Cmd::HashPassword => hash_password_cmd(),
+        Cmd::Backup { dest, config, data_dir } => backup_cmd(dest, config, data_dir),
     }
 }
 
@@ -486,6 +498,19 @@ async fn run(
     drop(db_tx);
     let _ = writer.await;
     info!("bye");
+    Ok(())
+}
+
+/// M7 ops: compact online snapshot of the events DB (SQLite VACUUM INTO).
+/// Works while the server runs — the source is opened as a second
+/// connection and the snapshot is transactionally consistent.
+fn backup_cmd(dest: PathBuf, config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    let src = cfg.data_dir.join("sentinel.db");
+    db::backup(&src, &dest)?;
+    let size = std::fs::metadata(&dest)?.len();
+    println!("{}", dest.display());
+    println!("# {} bytes — snapshot of {}", size, src.display());
     Ok(())
 }
 

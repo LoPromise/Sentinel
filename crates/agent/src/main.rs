@@ -7,6 +7,7 @@ mod collect;
 mod config;
 mod enroll;
 mod fim;
+mod journald;
 mod rootcheck;
 mod runtime;
 mod sca;

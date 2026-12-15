@@ -53,7 +53,21 @@ maintainer scripts); see `docs/install.md`, `docs/rule-authoring.md` and
     # validate a rule set without starting the server
     ./target/release/sentinel-server check-rules --rules-dir ./rules
 
+    # compact online snapshot of the events DB (VACUUM INTO; safe while
+    # the server runs; destination must not exist yet)
+    ./target/release/sentinel-server backup /var/backups/sentinel-$(date +%F).db --data-dir ./data
+
 Dashboard/API: https://<host>:9443/ (self-signed; `-k` for curl).
+
+## Log sources (agent)
+
+The agent tails the files listed in `log_files` and ships raw lines;
+decoding happens server-side. On journald-only hosts (no rsyslog → no
+`/var/log/auth.log`) set `journald_enabled = true` (optionally
+`journald_units = ["ssh", "sudo"]`) to follow the journal instead —
+entries are rebuilt syslog-style (`identifier[pid]: message`), so the
+same decoders match. Resume across restarts is gap-free via a cursor file
+(`journald_cursor`).
 
 ## Endpoints
 
@@ -91,7 +105,7 @@ startup and refuses to start on errors; `check-rules` does the same offline.
 
 ## Tests & gates
 
-    cargo test                     # 120 unit tests
+    cargo test                     # 127 unit tests
 
 Milestone e2e scripts (self-contained PKI/config/workdir per run):
 
@@ -104,6 +118,8 @@ Milestone e2e scripts (self-contained PKI/config/workdir per run):
     scripts/m4-sca-test.sh         # M4 SCA round trip
     scripts/m4-ar-test.sh          # M4 active response (+ allowlist negative test)
     scripts/m5-test.sh             # M5 auth/UI/notifications
+    scripts/m7-journald-test.sh    # M7 journald source round trip
+                                   #   (skips if journalctl/systemd-cat absent)
     scripts/package-test.sh        # .deb/.rpm sanity gate
 
 RAM gates:

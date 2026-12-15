@@ -249,6 +249,22 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
         info!("active response ENABLED (allowlist-gated, audited)");
     }
 
+    // M7 journald source: follow the journal on journald-only hosts.
+    // Entries become plain "log" events — the same path as file tailing.
+    if cfg.journald_enabled {
+        info!(
+            units = ?cfg.journald_units,
+            cursor = %cfg.journald_cursor,
+            "journald source enabled"
+        );
+        crate::journald::spawn(
+            cfg.agent_id.clone(),
+            cfg.journald_units.clone(),
+            cfg.journald_cursor.clone(),
+            event_tx.clone(),
+        );
+    }
+
     // Log tailers.
     let fim_tx = event_tx.clone();
     collect::spawn_log_tailers(

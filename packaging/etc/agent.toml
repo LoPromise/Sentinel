@@ -13,6 +13,9 @@
 # Afterwards, edit agent.toml to enable what you want collected, e.g.:
 #
 #   log_files = ["/var/log/auth.log", "/var/log/syslog"]
+#   journald_enabled = true            # journald-only hosts (no rsyslog →
+#   journald_units = ["ssh", "sudo"]   # no auth.log): follow the journal
+#                                      # instead (empty units = everything)
 #   fim_dirs = ["/etc", "/usr/local/bin"]
 #   fim_scan_secs = 300
 #   rootcheck_interval_secs = 3600

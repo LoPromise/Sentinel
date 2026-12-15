@@ -25,6 +25,12 @@ regex = 'sshd\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
 The agent tails the files listed in its `log_files` config and ships raw
 lines; decoding happens server-side, so one decoder set serves all agents.
 
+On journald-only hosts (no rsyslog, hence no `/var/log/auth.log`) the agent
+can follow the journal instead — `journald_enabled = true`, optionally
+`journald_units = ["ssh", "sudo"]`. Each entry is rebuilt syslog-style
+(`identifier[pid]: message` from `SYSLOG_IDENTIFIER`/`_PID`/`MESSAGE`), so
+the decoders above match journald entries unchanged.
+
 ## Rules
 
 A rule fires when **all** of its conditions match the fields extracted by
