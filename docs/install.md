@@ -101,7 +101,8 @@ commands can ever run, capped by `ar_max_per_hour`.
 systemctl status sentinel-server        # / sentinel-agent
 journalctl -u sentinel-server -f
 sentinel-server check-rules             # validate rules/decoders before restart
-sentinel-server refresh-feeds           # distro CVE feeds (debsecan + NVD)
+sentinel-server refresh-feeds           # distro CVE feeds (debsecan + NVD);
+                                        # feed failure keeps last-good rows, exits 1
 ```
 
 Rule/decoder edits in `/var/lib/sentinel/rules/` take effect on restart

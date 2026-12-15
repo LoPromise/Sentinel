@@ -55,3 +55,10 @@ pub fn get_feed_meta(conn: &Connection, key: &str) -> Option<String> {
     })
     .ok()
 }
+
+/// Drop a feed_meta key (e.g. clearing the last feed error after a clean
+/// refresh).
+pub fn delete_feed_meta(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM feed_meta WHERE key = ?1", params![key])?;
+    Ok(())
+}

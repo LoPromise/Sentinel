@@ -193,7 +193,11 @@ async fn main() -> Result<()> {
         Cmd::NewKey { config, data_dir, uses } => new_key(config, data_dir, uses),
         Cmd::CheckRules { rules_dir, config, data_dir } => check_rules(rules_dir, config, data_dir),
         Cmd::RefreshFeeds { config, data_dir, suites, nvd_file, nvd_url, no_nvd, debsecan_file, debsecan_url } => {
-            refresh_feeds(config, data_dir, suites, nvd_file, nvd_url, no_nvd, debsecan_file, debsecan_url)
+            let healthy = refresh_feeds(config, data_dir, suites, nvd_file, nvd_url, no_nvd, debsecan_file, debsecan_url)?;
+            if !healthy {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         Cmd::Cves { config, data_dir, agent_id, dpkg_status, suites } => {
             cves_cmd(config, data_dir, agent_id, dpkg_status, suites)
@@ -710,7 +714,7 @@ fn refresh_feeds(
     no_nvd: bool,
     debsecan_file: Option<PathBuf>,
     debsecan_url: Option<String>,
-) -> Result<()> {
+) -> Result<bool> {
     let cfg = load_config(config, data_dir, None, None)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
     let mut conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
@@ -718,34 +722,54 @@ fn refresh_feeds(
     let suites = default_suites(suites);
 
     // --- Debian curated debsecan feed (the M2 matching source) ---
+    // A fetch/parse failure never wipes the stored rows — they ARE the
+    // last-good. It is recorded in feed_meta (surfaced by the CVE API),
+    // printed to stderr (cron mail = the admin alert) and the CLI exits 1
+    // (§7: "fetch failure = keep last-good + alert").
     advisory::set_feed_meta(&conn, "suites", &suites.join(","))?;
+    let mut errors: Vec<String> = Vec::new();
     let mut debsecan_total = 0usize;
     for suite in &suites {
-        let n = match &debsecan_file {
-            Some(p) => {
-                let bytes = std::fs::read(p)
-                    .with_context(|| format!("reading debsecan file {}", p.display()))?;
-                let feed = debsecan::parse_debsecan_feed(&bytes)?;
-                debsecan::store_debsecan(&mut conn, suite, &feed)?
+        let fetched = fetch_debsecan(suite, &debsecan_file, &debsecan_url);
+        match fetched {
+            // Parsed, but a 0-row feed is never legitimate: a truncated
+            // download or an error page. Keep the stored rows.
+            Ok(feed) if feed.vulns.is_empty() => record_feed_error(
+                &mut conn,
+                &format!("debsecan[{suite}]"),
+                "parsed feed carries 0 vulnerabilities",
+                &mut errors,
+            ),
+            Ok(feed) => {
+                let prev = debsecan::stored_count(&mut conn, suite).unwrap_or(0);
+                if prev > 0 && feed.vulns.len() * 2 < prev {
+                    eprintln!(
+                        "warning: debsecan[{suite}] shrank {prev} -> {} rows (>50% drop) — storing, verify the feed",
+                        feed.vulns.len()
+                    );
+                }
+                match debsecan::store_debsecan(&mut conn, suite, &feed) {
+                    Ok(n) => {
+                        debsecan_total += n;
+                        eprintln!("debsecan: {n} vulnerabilities stored for {suite}");
+                        advisory::set_feed_meta(&conn, "debsecan_refreshed_ms", &now_ms().to_string())?;
+                        advisory::set_feed_meta(&conn, "debsecan_rows", &n.to_string())?;
+                    }
+                    Err(e) => record_feed_error(
+                        &mut conn,
+                        &format!("debsecan[{suite}]"),
+                        &format!("{e:#}"),
+                        &mut errors,
+                    ),
+                }
             }
-            None => {
-                let url = debsecan_url
-                    .clone()
-                    .unwrap_or_else(|| {
-                        "https://security-tracker.debian.org/tracker/debsecan/release/1/{suite}"
-                            .to_string()
-                    })
-                    .replace("{suite}", suite);
-                eprintln!("downloading {url} ...");
-                let bytes = http_get_vec(&url, 32)?;
-                let feed = debsecan::parse_debsecan_feed(&bytes)?;
-                debsecan::store_debsecan(&mut conn, suite, &feed)?
-            }
-        };
-        eprintln!("debsecan: {} vulnerabilities stored for {suite}", n);
-        debsecan_total += n;
-        advisory::set_feed_meta(&conn, "debsecan_refreshed_ms", &now_ms().to_string())?;
-        advisory::set_feed_meta(&conn, "debsecan_rows", &n.to_string())?;
+            Err(e) => record_feed_error(
+                &mut conn,
+                &format!("debsecan[{suite}]"),
+                &format!("{e:#}"),
+                &mut errors,
+            ),
+        }
     }
 
     // --- NVD CVE metadata (CVSS enrichment; secondary source) ---
@@ -753,32 +777,19 @@ fn refresh_feeds(
     if no_nvd {
         eprintln!("nvd: skipped (--no-nvd)");
     } else {
-        let parsed = match nvd_file {
-            Some(p) => {
-                let f = std::fs::File::open(&p)
-                    .with_context(|| format!("reading NVD file {}", p.display()))?;
-                nvd::parse_nvd_feed(std::io::BufReader::new(f))?
-            }
-            None => {
-                let url = nvd_url.unwrap_or_else(|| {
-                    "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-modified.json.gz".to_string()
-                });
-                eprintln!("downloading {url} ...");
-                let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::new(std::io::Cursor::new(
-                    http_get_vec(&url, 256)?,
-                )));
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut gz, &mut s).context("decompressing NVD feed")?;
-                nvd::parse_nvd_feed(std::io::Cursor::new(s))?
-            }
-        };
-        nvd_stored = nvd::store_nvd(&mut conn, &parsed.rows)?;
-        advisory::set_feed_meta(&conn, "nvd_refreshed_ms", &now_ms().to_string())?;
-        advisory::set_feed_meta(&conn, "nvd_rows", &nvd_stored.to_string())?;
-        eprintln!(
-            "nvd: {} CVEs stored ({} rejected skipped)",
-            nvd_stored, parsed.rejected
-        );
+        let parsed = fetch_nvd(&nvd_file, &nvd_url);
+        match parsed {
+            Ok(parsed) => match nvd::store_nvd(&mut conn, &parsed.rows) {
+                Ok(n) => {
+                    nvd_stored = n;
+                    advisory::set_feed_meta(&conn, "nvd_refreshed_ms", &now_ms().to_string())?;
+                    advisory::set_feed_meta(&conn, "nvd_rows", &n.to_string())?;
+                    eprintln!("nvd: {n} CVEs stored ({} rejected skipped)", parsed.rejected);
+                }
+                Err(e) => record_feed_error(&mut conn, "nvd", &format!("{e:#}"), &mut errors),
+            },
+            Err(e) => record_feed_error(&mut conn, "nvd", &format!("{e:#}"), &mut errors),
+        }
     }
 
     println!(
@@ -787,7 +798,84 @@ fn refresh_feeds(
         nvd_stored,
         suites.join(", ")
     );
-    Ok(())
+    if errors.is_empty() {
+        let _ = advisory::delete_feed_meta(&mut conn, "feed_error");
+        let _ = advisory::delete_feed_meta(&mut conn, "feed_error_ms");
+        return Ok(true);
+    }
+    eprintln!("---");
+    for e in &errors {
+        eprintln!("feed error: {e}");
+    }
+    eprintln!(
+        "{} feed error(s) - last-good data kept; re-run when the feed is reachable",
+        errors.len()
+    );
+    Ok(false)
+}
+
+/// Record one feed failure: stderr (cron mail = the admin alert), feed_meta
+/// (audit trail, surfaced by the CVE API) and the caller's error list. The
+/// stored rows are untouched — they are the last-good.
+fn record_feed_error(conn: &mut rusqlite::Connection, label: &str, msg: &str, errors: &mut Vec<String>) {
+    eprintln!("{label}: FAILED — keeping last-good: {msg}");
+    let _ = advisory::set_feed_meta(conn, "feed_error", &format!("{label}: {msg}"));
+    let _ = advisory::set_feed_meta(conn, "feed_error_ms", &now_ms().to_string());
+    errors.push(format!("{label}: {msg}"));
+}
+
+/// Fetch + parse one suite's debsecan feed (file or URL). Errors are
+/// returned, not propagated by the caller — they get recorded as last-good
+/// failures (a `?` inside a match arm would escape the function).
+fn fetch_debsecan(
+    suite: &str,
+    file: &Option<PathBuf>,
+    url: &Option<String>,
+) -> Result<debsecan::DebsecanFeed> {
+    match file {
+        Some(p) => {
+            let bytes = std::fs::read(p)
+                .with_context(|| format!("reading debsecan file {}", p.display()))?;
+            debsecan::parse_debsecan_feed(&bytes)
+        }
+        None => {
+            let url = url
+                .clone()
+                .unwrap_or_else(|| {
+                    "https://security-tracker.debian.org/tracker/debsecan/release/1/{suite}"
+                        .to_string()
+                })
+                .replace("{suite}", suite);
+            eprintln!("downloading {url} ...");
+            let bytes = http_get_vec(&url, 32)?;
+            debsecan::parse_debsecan_feed(&bytes)
+        }
+    }
+}
+
+/// Fetch + parse the NVD feed (file or gzipped URL); same record-don't-
+/// propagate contract as fetch_debsecan.
+fn fetch_nvd(file: &Option<PathBuf>, url: &Option<String>) -> Result<nvd::NvdParseResult> {
+    match file {
+        Some(p) => {
+            let f = std::fs::File::open(p)
+                .with_context(|| format!("reading NVD file {}", p.display()))?;
+            nvd::parse_nvd_feed(std::io::BufReader::new(f))
+        }
+        None => {
+            let url = url.clone().unwrap_or_else(|| {
+                "https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-modified.json.gz".to_string()
+            });
+            eprintln!("downloading {url} ...");
+            let bytes = http_get_vec(&url, 256)?;
+            let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::new(std::io::Cursor::new(
+                bytes,
+            )));
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut gz, &mut s).context("decompressing NVD feed")?;
+            nvd::parse_nvd_feed(std::io::Cursor::new(s))
+        }
+    }
 }
 
 fn cves_cmd(
@@ -897,4 +985,146 @@ fn drain_anomaly_rows(
         });
     }
     rows
+}
+
+// ---------------------------------------------------------------------------
+// Feed-refresh last-good tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    /// 3-vulnerability feed (the shrink check needs prev > 2x new).
+    const FEED_3: &str = concat!(
+        "VERSION 1\n",
+        "\n",
+        "CVE-2024-0001,,first\n",
+        "CVE-2024-0002,,second\n",
+        "CVE-2024-0003,,third\n",
+        "\n",
+        "pkgA,0,BMH,R,1.2.3,\n",
+        "pkgB,1,,R,,\n",
+        "pkgC,2,BMH,R,2.0,\n",
+        "\n",
+        "srcmap-placeholder\n",
+    );
+    const FEED_1: &str = concat!(
+        "VERSION 1\n",
+        "\n",
+        "CVE-2024-0001,,first\n",
+        "\n",
+        "pkgA,0,BMH,R,1.2.3,\n",
+        "\n",
+        "srcmap-placeholder\n",
+    );
+    /// Parses fine (3 sections) but every package entry fails vnum -> 0 vulns.
+    const FEED_EMPTY: &str = concat!(
+        "VERSION 1\n",
+        "\n",
+        "CVE-2024-0001,,x\n",
+        "\n",
+        "pkgA,x,BMH,R,1.0,\n",
+        "\n",
+        "srcmap-placeholder\n",
+    );
+
+    fn workdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sentinel-refresh-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn refresh(
+        dir: &std::path::Path,
+        debsecan: &std::path::Path,
+        nvd: Option<&std::path::Path>,
+    ) -> bool {
+        refresh_feeds(
+            None,
+            Some(dir.to_path_buf()),
+            vec![],
+            nvd.map(|p| p.to_path_buf()),
+            None,
+            nvd.is_none(),
+            Some(debsecan.to_path_buf()),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn rows(dir: &std::path::Path) -> usize {
+        let conn = db::open(&dir.join("sentinel.db")).unwrap();
+        debsecan::stored_count(&conn, "trixie").unwrap()
+    }
+
+    fn feed_meta(dir: &std::path::Path, key: &str) -> Option<String> {
+        let conn = db::open(&dir.join("sentinel.db")).unwrap();
+        advisory::get_feed_meta(&conn, key).map(|s| s.to_string())
+    }
+
+    #[test]
+    fn feeds_store_and_clear_error() {
+        let dir = workdir("happy");
+        let feed = dir.join("feed.txt");
+        std::fs::write(&feed, FEED_3).unwrap();
+        assert!(refresh(&dir, &feed, None));
+        assert_eq!(rows(&dir), 3);
+        assert!(feed_meta(&dir, "debsecan_refreshed_ms").is_some());
+        assert!(feed_meta(&dir, "feed_error").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn feeds_empty_feed_keeps_last_good() {
+        let dir = workdir("empty");
+        let feed = dir.join("feed.txt");
+        std::fs::write(&feed, FEED_3).unwrap();
+        assert!(refresh(&dir, &feed, None));
+        std::fs::write(&feed, FEED_EMPTY).unwrap();
+        assert!(!refresh(&dir, &feed, None));
+        assert_eq!(rows(&dir), 3, "last-good must survive a 0-row feed");
+        let err = feed_meta(&dir, "feed_error").unwrap();
+        assert!(err.contains("trixie") && err.contains("0 vulnerabilities"), "{err}");
+        assert!(feed_meta(&dir, "feed_error_ms").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn feeds_missing_file_keeps_last_good() {
+        let dir = workdir("missing");
+        let feed = dir.join("feed.txt");
+        std::fs::write(&feed, FEED_3).unwrap();
+        assert!(refresh(&dir, &feed, None));
+        assert!(!refresh(&dir, &dir.join("nope.txt"), None));
+        assert_eq!(rows(&dir), 3);
+        assert!(feed_meta(&dir, "feed_error").unwrap().contains("reading"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn feeds_shrink_stores_with_warning() {
+        let dir = workdir("shrink");
+        let feed = dir.join("feed.txt");
+        std::fs::write(&feed, FEED_3).unwrap();
+        assert!(refresh(&dir, &feed, None));
+        std::fs::write(&feed, FEED_1).unwrap();
+        assert!(refresh(&dir, &feed, None), "a >50% drop is a warning, not a rejection");
+        assert_eq!(rows(&dir), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn feeds_nvd_failure_does_not_block_debsecan() {
+        let dir = workdir("nvd");
+        let feed = dir.join("feed.txt");
+        std::fs::write(&feed, FEED_3).unwrap();
+        let bad_nvd = dir.join("bad.nvd.json");
+        std::fs::write(&bad_nvd, b"not a json feed").unwrap();
+        assert!(!refresh(&dir, &feed, Some(&bad_nvd)));
+        assert_eq!(rows(&dir), 3, "debsecan stored despite the nvd failure");
+        assert!(feed_meta(&dir, "feed_error").unwrap().contains("nvd"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

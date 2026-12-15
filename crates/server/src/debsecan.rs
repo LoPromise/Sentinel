@@ -233,12 +233,21 @@ pub fn store_debsecan(conn: &mut Connection, suite: &str, feed: &DebsecanFeed) -
 /// Suites present in the debsecan_vulns table (feeds actually loaded).
 pub fn stored_suites(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("SELECT DISTINCT suite FROM debsecan_vulns ORDER BY suite")?;
-    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Rows currently stored for one suite — the last-good size, used by the
+/// refresh shrink check.
+pub fn stored_count(conn: &Connection, suite: &str) -> Result<usize> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM debsecan_vulns WHERE suite = ?1",
+        params![suite],
+        |r| r.get(0),
+    )?;
+    Ok(n as usize)
 }
 
 // ---------------------------------------------------------------------------

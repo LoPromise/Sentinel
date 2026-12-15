@@ -105,7 +105,7 @@ startup and refuses to start on errors; `check-rules` does the same offline.
 
 ## Tests & gates
 
-    cargo test                     # 127 unit tests
+    cargo test                     # 132 unit tests
 
 Milestone e2e scripts (self-contained PKI/config/workdir per run):
 

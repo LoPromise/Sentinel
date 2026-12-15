@@ -477,10 +477,14 @@ async fn agent_cves(
         Ok(report) => {
             let feed_ms: Option<i64> =
                 advisory::get_feed_meta(&conn, "debsecan_refreshed_ms").and_then(|v| v.parse().ok());
+            // Last feed failure (debsecan or nvd), cleared by a clean refresh.
+            let feed_err =
+                advisory::get_feed_meta(&conn, "feed_error").filter(|s| !s.is_empty());
             Json(serde_json::json!({
                 "agent_id": id,
                 "suites": suite_refs,
                 "feed_refreshed_ms": feed_ms,
+                "feed_error": feed_err,
                 "packages_checked": report.packages_checked,
                 "malformed_versions": report.malformed_versions,
                 "packages_without_source": report.packages_without_source,
