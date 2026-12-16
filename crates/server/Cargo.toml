@@ -14,6 +14,9 @@ path = "src/main.rs"
 # Build with `cargo build -p sentinel-server --features dhat`; the server
 # dumps dhat-heap.json into its CWD on a clean (ctrl_c) shutdown.
 dhat = ["dep:dhat"]
+# M9 memory hardening: SecretString zeroizes on drop + mlocks its buffer.
+# Forwarded to sentinel-common. Default off so secrets stay inspectable.
+hardened-memory = ["sentinel-common/hardened-memory"]
 # G3 (PLAN.md §7): libyara fallback engine for YARA rules yara-x rejects
 # (e.g. `entrypoint`, base64 string modifiers). Builds libyara 4.5.5 from
 # source via yara-sys (vendored + pre-generated bindings, no bindgen, no

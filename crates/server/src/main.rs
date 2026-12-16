@@ -30,11 +30,12 @@ use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio_rustls::server::TlsAcceptor;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use certs::Pki;
 use config::ServerConfig;
+use sentinel_common::SecretString;
 
 /// M6 leak check: heap-profiled allocator when built with `--features dhat`
 /// (scripts/dhat-leak.sh; the server dumps dhat-heap.json on clean exit).
@@ -258,7 +259,9 @@ async fn main() -> Result<()> {
 /// section. TTY => hidden prompt; piped => read one line from stdin.
 fn hash_password_cmd() -> Result<()> {
     use std::io::{IsTerminal, Read};
-    let pw = if std::io::stdin().is_terminal() {
+    // M9: the typed/piped password is secret material — wrap it so hardened
+    // builds zeroize + mlock the copy argon2 works from.
+    let pw = SecretString::from_string(if std::io::stdin().is_terminal() {
         rpassword::prompt_password("Password: ")?
             .trim_end_matches('\n')
             .to_string()
@@ -266,11 +269,11 @@ fn hash_password_cmd() -> Result<()> {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
         buf.trim_end_matches(['\n', '\r']).to_string()
-    };
+    });
     if pw.is_empty() {
         bail!("empty password — refusing to hash");
     }
-    println!("{}", auth::hash_password(&pw)?);
+    println!("{}", auth::hash_password(pw.as_str())?);
     Ok(())
 }
 
@@ -459,6 +462,28 @@ async fn run(
             .context("PKI load/create failed")?,
     );
     info!("PKI at {} (CA CN=sentinel-ca)", pki.dir.display());
+
+    // M9 tamper watch: every 5 min, re-hash the in-memory CA/server key
+    // buffers against their construction fingerprints. Cheap (blake3 over
+    // ~2 KiB) and meaningful in both build modes — a mismatch means
+    // something overwrote key memory in place.
+    {
+        let watch_pki = Arc::clone(&pki);
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(300));
+            iv.tick().await; // first tick is immediate
+            loop {
+                iv.tick().await;
+                if let Err(which) = watch_pki.check_integrity() {
+                    warn!("memory hardening: {which} memory changed since load — tamper suspected");
+                }
+            }
+        });
+        info!(
+            "memory hardening: PKI tamper watch armed (5m interval, CA fp {})",
+            &pki.ca_fingerprint()[..12]
+        );
+    }
 
     // --- agent mTLS port ---
     let agent_tls = server_tls_config(&pki, Some(&pki.ca_cert_pem))?;

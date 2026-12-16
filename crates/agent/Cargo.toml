@@ -9,6 +9,11 @@ description = "Sentinel security agent: low-memory endpoint collector"
 name = "sentinel-agent"
 path = "src/main.rs"
 
+[features]
+# M9 memory hardening: forwarded to sentinel-common (SecretString zeroize +
+# mlock). Default off so secrets stay inspectable in gdb/core dumps.
+hardened-memory = ["sentinel-common/hardened-memory"]
+
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23"

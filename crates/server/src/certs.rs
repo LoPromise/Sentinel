@@ -12,6 +12,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, SanType,
 };
+use sentinel_common::SecretString;
 
 pub const CA_CERT_FILE: &str = "ca-cert.pem";
 pub const CA_KEY_FILE: &str = "ca-key.pem";
@@ -21,9 +22,12 @@ pub const SERVER_KEY_FILE: &str = "server-key.pem";
 pub struct Pki {
     pub dir: PathBuf,
     pub ca_cert_pem: String,
-    pub ca_key_pem: String,
+    /// CA private key — secret material; `SecretString` so a hardened build
+    /// zeroizes it on drop and mlocks it against swapping (M9).
+    pub ca_key_pem: SecretString,
     pub server_cert_pem: String,
-    pub server_key_pem: String,
+    /// Server private key — same treatment as the CA key.
+    pub server_key_pem: SecretString,
 }
 
 impl Pki {
@@ -39,9 +43,9 @@ impl Pki {
             return Ok(Pki {
                 dir: dir.to_path_buf(),
                 ca_cert_pem: fs::read_to_string(&ca_cert)?,
-                ca_key_pem: fs::read_to_string(&ca_key)?,
+                ca_key_pem: SecretString::from_string(fs::read_to_string(&ca_key)?),
                 server_cert_pem: fs::read_to_string(&srv_cert)?,
-                server_key_pem: fs::read_to_string(&srv_key)?,
+                server_key_pem: SecretString::from_string(fs::read_to_string(&srv_key)?),
             });
         }
         Self::generate(dir, server_names)
@@ -95,17 +99,16 @@ impl Pki {
         Ok(Pki {
             dir: dir.to_path_buf(),
             ca_cert_pem,
-            ca_key_pem,
+            ca_key_pem: SecretString::from_string(ca_key_pem),
             server_cert_pem: srv_cert_pem,
-            server_key_pem: srv_key.serialize_pem(),
+            server_key_pem: SecretString::from_string(srv_key.serialize_pem()),
         })
     }
 
     /// Issue a fresh client cert for an agent. CN = agent_id (used for
     /// identity binding on the mTLS agent port). Returns (cert_pem, key_pem).
-    pub fn issue_agent_cert(&self, agent_id: &str) -> Result<(String, String)> {
+    pub fn issue_agent_cert(&self, agent_id: &str) -> Result<(String, SecretString)> {
         let key = KeyPair::generate().context("generating agent key")?;
-        let key_pem = key.serialize_pem();
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, agent_id);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -113,7 +116,28 @@ impl Pki {
         let issuer =
             Issuer::from_ca_cert_pem(&self.ca_cert_pem, KeyPair::from_pem(&self.ca_key_pem)?)?;
         let cert_pem = params.signed_by(&key, &issuer)?.pem();
+        // M9: the freshly issued private key is secret material — wrap it so a
+        // hardened build zeroizes the PEM copy we control (the rcgen KeyPair
+        // itself is transient inside rcgen; rustls' parsed copy is rustls').
+        let key_pem = SecretString::from_string(key.serialize_pem());
         Ok((cert_pem, key_pem))
+    }
+
+    /// M9 tamper watch: blake3 fingerprints captured at load/generate.
+    pub fn ca_fingerprint(&self) -> &str {
+        self.ca_key_pem.fingerprint()
+    }
+
+    /// M9 tamper watch: re-hash the live key buffers; `Err(name)` when
+    /// memory was overwritten in place since load.
+    pub fn check_integrity(&self) -> Result<(), &'static str> {
+        if !self.ca_key_pem.intact() {
+            return Err("CA key");
+        }
+        if !self.server_key_pem.intact() {
+            return Err("server key");
+        }
+        Ok(())
     }
 }
 

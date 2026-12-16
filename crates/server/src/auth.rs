@@ -13,6 +13,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use axum::http::HeaderMap;
 use base64::Engine as _;
 use rand::RngCore;
+use sentinel_common::SecretString;
 
 /// Argon2id PHC hash for a plaintext password (fresh random 16-byte salt).
 /// OWASP-recommended defaults: Argon2id, m=19 MiB, t=2, p=1.
@@ -39,10 +40,12 @@ pub fn verify_password(pw: &str, phc: &str) -> bool {
 }
 
 /// New opaque session token: 32 random bytes, hex-encoded.
-pub fn new_token() -> String {
+pub fn new_token() -> SecretString {
     let mut b = [0u8; 32];
     rand::rng().fill_bytes(&mut b);
-    to_hex(&b)
+    // M9: session tokens are bearer secrets — wrap them (hardened builds
+    // zeroize + mlock). Only the sha256 hash is ever stored.
+    SecretString::from_string(to_hex(&b))
 }
 
 /// sha256 hex of a token — what the sessions table stores.

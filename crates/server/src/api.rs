@@ -32,7 +32,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rusqlite::Connection;
 use rust_embed::RustEmbed;
-use sentinel_common::{EnrollRequest, EnrollResponse};
+use sentinel_common::{EnrollRequest, EnrollResponse, SecretString};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
@@ -202,6 +202,9 @@ async fn auth_login(
     Json(req): Json<LoginReq>,
 ) -> axum::response::Response {
     let username = req.username.trim();
+    // M9: the plaintext password is secret material — wrap it (hardened
+    // builds zeroize + mlock) instead of leaving it on the request heap.
+    let password = SecretString::from_string(req.password);
     let mut conn = match st.db.lock() {
         Ok(c) => c,
         Err(e) => {
@@ -226,7 +229,7 @@ async fn auth_login(
         });
     let ok = phc
         .as_deref()
-        .map(|h| crate::auth::verify_password(&req.password, h))
+        .map(|h| crate::auth::verify_password(password.as_str(), h))
         .unwrap_or(false);
     if !ok {
         warn!("failed login attempt for user '{}'", username);
@@ -475,10 +478,12 @@ async fn users_create(
                 .into_response()
         }
     };
-    if !min_password_ok(&body.password) {
+    // M9: wrap the plaintext password (hardened builds zeroize + mlock).
+    let password = SecretString::from_string(body.password);
+    if !min_password_ok(&password) {
         return password_too_short();
     }
-    let hash = match crate::auth::hash_password(&body.password) {
+    let hash = match crate::auth::hash_password(&password) {
         Ok(h) => h,
         Err(e) => {
             warn!("hash_password: {e}");
@@ -594,10 +599,12 @@ async fn users_set_password(
     if let Err(r) = admin_gate(sess) {
         return r;
     }
-    if !min_password_ok(&body.password) {
+    // M9: wrap the plaintext password (hardened builds zeroize + mlock).
+    let password = SecretString::from_string(body.password);
+    if !min_password_ok(&password) {
         return password_too_short();
     }
-    let hash = match crate::auth::hash_password(&body.password) {
+    let hash = match crate::auth::hash_password(&password) {
         Ok(h) => h,
         Err(e) => {
             warn!("hash_password: {e}");
@@ -651,10 +658,13 @@ async fn auth_password(
                 .into_response()
         }
     };
-    if !min_password_ok(&body.new_password) {
+    // M9: both plaintext passwords are secret material — wrap them.
+    let new_password = SecretString::from_string(body.new_password);
+    let current_password = SecretString::from_string(body.current_password);
+    if !min_password_ok(&new_password) {
         return password_too_short();
     }
-    let new_hash = match crate::auth::hash_password(&body.new_password) {
+    let new_hash = match crate::auth::hash_password(&new_password) {
         Ok(h) => h,
         Err(e) => {
             warn!("hash_password: {e}");
@@ -678,7 +688,7 @@ async fn auth_password(
         });
     let ok = current
         .as_deref()
-        .map(|h| crate::auth::verify_password(&body.current_password, h))
+        .map(|h| crate::auth::verify_password(current_password.as_str(), h))
         .unwrap_or(false);
     if !ok {
         warn!("password change: wrong current password for '{}'", username);
@@ -739,7 +749,9 @@ async fn enroll(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let agent_addr = agent_addr_for(&st.agent_listen, host_header.as_deref());
-    let key = req.enrollment_key.trim();
+    // M9: enrollment key = 64 hex chars of enrollment authority — secret
+    // until consumed; wrap it (hardened builds zeroize + mlock).
+    let key = SecretString::from_str(req.enrollment_key.trim());
     if key.is_empty() {
         return error("empty enrollment key");
     }
@@ -769,7 +781,7 @@ async fn enroll(
                 return error("internal error");
             }
         };
-        db::consume_key_and_insert_agent(&mut conn, key, &agent_id, &req.hostname)
+        db::consume_key_and_insert_agent(&mut conn, key.as_str(), &agent_id, &req.hostname)
     };
     match res {
         Ok(true) => {
@@ -780,7 +792,9 @@ async fn enroll(
                     ok: true,
                     agent_id: Some(agent_id),
                     cert_pem: Some(issued.0),
-                    key_pem: Some(issued.1),
+                    // transient copy: EnrollResponse is wire JSON (serde-owned);
+                    // the SecretString copy is zeroized when the handler ends.
+                    key_pem: Some(issued.1.as_str().to_string()),
                     agent_addr,
                     error: None,
                 }),
@@ -2090,7 +2104,12 @@ async fn enrollment_key_create(
         )
             .into_response();
     }
-    let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    // M9: 64 hex chars of enrollment authority — secret until used.
+    let key = SecretString::from_string(format!(
+        "{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    ));
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
@@ -2101,10 +2120,10 @@ async fn enrollment_key_create(
                 .into_response()
         }
     };
-    match db::insert_enrollment_key(&conn, &key, body.uses) {
+    match db::insert_enrollment_key(&conn, key.as_str(), body.uses) {
         Ok(()) => (
             StatusCode::CREATED,
-            Json(serde_json::json!({"key": key, "uses": body.uses})),
+            Json(serde_json::json!({"key": key.as_str(), "uses": body.uses})),
         )
             .into_response(),
         Err(e) => {

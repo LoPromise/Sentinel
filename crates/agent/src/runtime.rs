@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use sentinel_common::{AgentMsg, ArCommand, Event, ScaPolicy, ServerMsg, PROTOCOL_VERSION};
+use sentinel_common::{
+    AgentMsg, ArCommand, Event, ScaPolicy, SecretString, ServerMsg, PROTOCOL_VERSION,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -18,11 +20,39 @@ pub async fn run(cfg: AgentConfig) -> Result<()> {
     if cfg.agent_id.is_empty() {
         bail!("not enrolled — run `sentinel-agent enroll` first");
     }
+    // M9 tamper watch (process lifetime): session() publishes the currently
+    // loaded client key here; every 5 min we re-hash it against its
+    // construction fingerprint — a mismatch means in-place memory tampering.
+    let key_slot: Arc<std::sync::Mutex<Option<Arc<SecretString>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    {
+        let slot = Arc::clone(&key_slot);
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(300));
+            iv.tick().await; // first tick is immediate
+            loop {
+                iv.tick().await;
+                let cur = slot.lock().map(|g| g.clone()).ok().flatten();
+                if let Some(k) = cur {
+                    if !k.intact() {
+                        warn!(
+                            "memory hardening: client key memory changed since load — tamper suspected"
+                        );
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(feature = "hardened-memory")]
+    info!("memory hardening active (zeroize + mlock + 5m tamper watch)");
     let mut backoff = Duration::from_secs(1);
     loop {
         let result = tokio::select! {
-            r = session(&cfg) => r,
-            _ = tokio::signal::ctrl_c() => { info!("shutting down"); return Ok(()); }
+            r = session(&cfg, &key_slot) => r,
+            _ = tokio::signal::ctrl_c() => {
+                info!("shutting down");
+                return Ok(());
+            }
         };
         match result {
             Ok(()) => {
@@ -39,14 +69,26 @@ pub async fn run(cfg: AgentConfig) -> Result<()> {
     }
 }
 
-async fn session(cfg: &AgentConfig) -> Result<()> {
+async fn session(
+    cfg: &AgentConfig,
+    key_slot: &Arc<std::sync::Mutex<Option<Arc<SecretString>>>>,
+) -> Result<()> {
     let ca_pem = std::fs::read_to_string(&cfg.ca_cert_path)
         .with_context(|| format!("reading CA cert {}", cfg.ca_cert_path))?;
     let cert_pem = std::fs::read_to_string(&cfg.client_cert_path)
         .with_context(|| format!("reading client cert {}", cfg.client_cert_path))?;
-    let key_pem = std::fs::read_to_string(&cfg.client_key_path)
-        .with_context(|| format!("reading client key {}", cfg.client_key_path))?;
-    let tls = client_tls_config(&ca_pem, Some((&cert_pem, &key_pem)))?;
+    // M9: the client private key is the agent's crown jewel — wrap it so a
+    // hardened build zeroizes the PEM copy on drop and mlocks it against
+    // swapping; publish it for the tamper watch (the Arc keeps it alive
+    // across reconnects so the watch always tracks the current key).
+    let key_pem = Arc::new(SecretString::from_string(
+        std::fs::read_to_string(&cfg.client_key_path)
+            .with_context(|| format!("reading client key {}", cfg.client_key_path))?,
+    ));
+    if let Ok(mut g) = key_slot.lock() {
+        *g = Some(Arc::clone(&key_pem));
+    }
+    let tls = client_tls_config(&ca_pem, Some((&cert_pem, key_pem.as_str())))?;
     let name = cfg.tls_server_name()?;
 
     let tcp = TcpStream::connect(&cfg.server)

@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod secret;
+pub use secret::SecretString;
+
 /// Protocol version. Bump on breaking wire changes; server rejects mismatched agents.
 pub const PROTOCOL_VERSION: u32 = 1;
 

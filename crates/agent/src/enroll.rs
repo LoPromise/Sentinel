@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use sentinel_common::EnrollResponse;
+use sentinel_common::{EnrollResponse, SecretString};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -27,6 +27,9 @@ pub async fn enroll(
     let ca_path = abs_existing(ca_cert_path);
     let ca_pem = fs::read_to_string(&ca_path)
         .with_context(|| format!("reading CA cert {}", ca_path.display()))?;
+    // M9: the enrollment key is 64 hex chars of enrollment authority —
+    // secret until the server consumes it; wrap it (hardened: zeroize+mlock).
+    let enroll_key = SecretString::from_str(enroll_key);
 
     // TLS: trust only the sentinel CA, no client cert yet.
     let tls = client_tls_config(&ca_pem, None)?;
@@ -40,12 +43,12 @@ pub async fn enroll(
         .context("TLS handshake with API failed")?;
 
     let body = serde_json::json!({
-        "enrollment_key": enroll_key,
+        "enrollment_key": enroll_key.as_str(),
         "hostname": hostname(),
         "agent_id": null,
     });
     let resp = http_post_json(stream, server, "/api/v1/enroll", &body).await?;
-    let parsed: EnrollResponse =
+    let mut parsed: EnrollResponse =
         serde_json::from_slice(&resp).context("malformed enrollment response")?;
     if !parsed.ok {
         bail!(
@@ -61,10 +64,14 @@ pub async fn enroll(
         .cert_pem
         .clone()
         .context("server returned no cert_pem")?;
-    let key_pem = parsed
-        .key_pem
-        .clone()
-        .context("server returned no key_pem")?;
+    // M9: the issued private key is secret material — wrap it so a hardened
+    // build zeroizes the PEM copy after it hits disk.
+    let key_pem = SecretString::from_string(
+        parsed
+            .key_pem
+            .take()
+            .context("server returned no key_pem")?,
+    );
 
     // Persist identity next to the config file, named after the config stem
     // so multiple agents can share one directory without clobbering each
@@ -79,7 +86,7 @@ pub async fn enroll(
     let cert_path = ident_dir.join(format!("{stem}-client-cert.pem"));
     let key_path = ident_dir.join(format!("{stem}-client-key.pem"));
     write_file(&cert_path, &cert_pem, false)?;
-    write_file(&key_path, &key_pem, true)?;
+    write_file(&key_path, key_pem.as_str(), true)?;
 
     let mut cfg = AgentConfig::default();
     // Telemetry port: prefer the server's explicit answer; fall back to the

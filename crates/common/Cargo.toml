@@ -3,7 +3,18 @@ name = "sentinel-common"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# M9 memory hardening: SecretString zeroizes on drop + mlocks its buffer.
+# Default off so secrets stay inspectable in gdb/core dumps. Enable via the
+# forwarding features on sentinel-server / sentinel-agent, or directly:
+#   cargo build --release -p sentinel-server --features hardened-memory
+hardened-memory = ["dep:zeroize", "dep:libc", "dep:tracing"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 utoipa = "4"
+blake3 = "1.8.9"
+zeroize = { version = "1", optional = true }
+libc = { version = "0.2", optional = true }
+tracing = { version = "0.1", optional = true }
