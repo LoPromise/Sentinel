@@ -36,42 +36,61 @@ pub async fn upload_loop(write_tx: mpsc::Sender<AgentMsg>, mut rx: mpsc::Receive
 
 async fn upload_one(tx: &mpsc::Sender<AgentMsg>, scan_id: &str, path: &str) -> Result<()> {
     let meta = tokio::fs::metadata(path).await?;
+    // Regular files only: the FIM watcher can queue directories (pmxcfs lock
+    // entries under /etc/pve), which open fine but read as EISDIR.
+    if !meta.is_file() {
+        return Ok(());
+    }
     let size = meta.len();
     if size > MAX_SCAN {
         tracing::debug!(path = %path, size, "file too large to scan, skipping");
         return Ok(());
     }
 
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buf = vec![0u8; CHUNK];
+    let mut head = 0;
+    while head < CHUNK {
+        match file.read(&mut buf[head..]).await? {
+            0 => break,
+            n => head += n,
+        }
+    }
+
+    // Declare what was actually read: stat lies on FUSE mounts (pmxcfs reports
+    // size 0 for files with content) and the server verifies declared ==
+    // received. A short first read is the exact total; larger files fall back
+    // to the stat hint.
+    let declared = if head < CHUNK { head as u64 } else { size };
+
     tx.send(AgentMsg::ScanRequest {
         scan_id: scan_id.to_string(),
         path: path.to_string(),
-        size,
+        size: declared,
     })
     .await?;
 
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut buf = vec![0u8; CHUNK];
     let mut seq: u32 = 0;
+    let mut filled = head;
     loop {
-        let mut filled = 0;
+        if filled > 0 {
+            tx.send(AgentMsg::ScanChunk {
+                scan_id: scan_id.to_string(),
+                seq,
+                data: B64.encode(&buf[..filled]),
+            })
+            .await?;
+            seq += 1;
+        }
+        if filled < CHUNK {
+            break; // short read = EOF
+        }
+        filled = 0;
         while filled < CHUNK {
             match file.read(&mut buf[filled..]).await? {
                 0 => break,
                 n => filled += n,
-                }
-        }
-        if filled == 0 {
-            break; // EOF
-        }
-        tx.send(AgentMsg::ScanChunk {
-            scan_id: scan_id.to_string(),
-            seq,
-            data: B64.encode(&buf[..filled]),
-        })
-        .await?;
-        seq += 1;
-        if filled < CHUNK {
-            break; // short read = EOF
+            }
         }
     }
 
