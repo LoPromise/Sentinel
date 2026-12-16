@@ -98,7 +98,10 @@ pub fn parse_debsecan_text(text: &str) -> Result<DebsecanFeed> {
     let mut lines = text.lines();
     let header = lines.next().unwrap_or("");
     if header.trim() != "VERSION 1" {
-        bail!("debsecan feed: expected 'VERSION 1' header, got {:?}", header);
+        bail!(
+            "debsecan feed: expected 'VERSION 1' header, got {:?}",
+            header
+        );
     }
 
     // Split the remainder into sections on blank lines. Consecutive or leading
@@ -203,7 +206,10 @@ pub fn parse_debsecan_text(text: &str) -> Result<DebsecanFeed> {
 /// insert every parsed vulnerability. Returns the number of rows stored.
 pub fn store_debsecan(conn: &mut Connection, suite: &str, feed: &DebsecanFeed) -> Result<usize> {
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM debsecan_vulns WHERE suite = ?1", params![suite])?;
+    tx.execute(
+        "DELETE FROM debsecan_vulns WHERE suite = ?1",
+        params![suite],
+    )?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT OR REPLACE INTO debsecan_vulns
@@ -359,11 +365,7 @@ struct VulnRow {
     other_versions: Vec<String>,
 }
 
-fn query_pkg_vulns(
-    stmt: &mut Statement<'_>,
-    suite: &str,
-    pkg: &str,
-) -> Result<Vec<VulnRow>> {
+fn query_pkg_vulns(stmt: &mut Statement<'_>, suite: &str, pkg: &str) -> Result<Vec<VulnRow>> {
     let rows = stmt.query_map(params![suite, pkg], |r| {
         let other_raw: String = r.get(6)?;
         Ok(VulnRow {
@@ -580,7 +582,10 @@ mod tests {
 
         let v1 = &feed.vulns[1];
         assert_eq!(v1.cve, "CVE-2026-0002");
-        assert_eq!(v1.other_versions, vec!["1.0".to_string(), "1.4".to_string()]);
+        assert_eq!(
+            v1.other_versions,
+            vec!["1.0".to_string(), "1.4".to_string()]
+        );
         assert!(v1.fix_available);
 
         let v2 = &feed.vulns[2];
@@ -725,7 +730,11 @@ mod tests {
         store_debsecan(&mut conn, "trixie", &feed).unwrap();
         store_debsecan(&mut conn, "trixie", &feed).unwrap(); // re-run must not duplicate
         let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM debsecan_vulns WHERE suite='trixie'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM debsecan_vulns WHERE suite='trixie'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 3);
     }

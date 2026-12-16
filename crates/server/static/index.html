@@ -18,6 +18,7 @@
     <a href="#/rules" data-page="rules">Rules</a>
     <a href="#/sca" data-page="sca">Policies/SCA</a>
     <a href="#/ar" data-page="ar">Active Response</a>
+    <a href="#/users" data-page="users">Users</a>
     <a href="#/settings" data-page="settings">Settings</a>
   </nav>
   <div id="topright">
@@ -31,12 +32,7 @@
   <form id="loginform" class="login-card" autocomplete="off">
     <h1>SENTINEL</h1>
     <p class="dim">sign in to continue</p>
-    <label>username
-      <select id="login-user">
-        <option value="admin">admin</option>
-        <option value="viewer">viewer</option>
-      </select>
-    </label>
+    <label>username <input id="login-user" type="text" autocomplete="username" required></label>
     <label>password <input id="login-pass" type="password" required></label>
     <div id="login-err" class="err hidden"></div>
     <button type="submit" class="btn primary">Sign in</button>

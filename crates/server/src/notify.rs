@@ -23,7 +23,7 @@ use rumqttc::{AsyncClient, MqttOptions, QoS};
 use tokio::sync::mpsc as tmc;
 use tracing::{debug, info, warn};
 
-use crate::config::{NotifyChannel, NotificationsConfig};
+use crate::config::{NotificationsConfig, NotifyChannel};
 use crate::db::AlertNotice;
 
 const CHANNEL_CAP: usize = 256;
@@ -61,13 +61,24 @@ pub fn spawn_notifier(cfg: &NotificationsConfig) -> Option<mpsc::SyncSender<Aler
                 url: url.clone(),
                 headers: headers.clone(),
             }),
-            NotifyChannel::Ntfy { url, topic, token, priority } => deliveries.push(Delivery::Ntfy {
+            NotifyChannel::Ntfy {
+                url,
+                topic,
+                token,
+                priority,
+            } => deliveries.push(Delivery::Ntfy {
                 url: url.clone(),
                 topic: topic.clone(),
                 token: token.clone(),
                 priority: *priority,
             }),
-            NotifyChannel::Mqtt { url, topic, username, password, client_id } => {
+            NotifyChannel::Mqtt {
+                url,
+                topic,
+                username,
+                password,
+                client_id,
+            } => {
                 let (tx, rx) = tmc::channel::<String>(MQTT_QUEUE_CAP);
                 let url = url.clone();
                 let topic = topic.clone();
@@ -90,8 +101,7 @@ pub fn spawn_notifier(cfg: &NotificationsConfig) -> Option<mpsc::SyncSender<Aler
         .ok()?;
     info!(
         channels = cfg.channels.len(),
-        min_level,
-        "notifications enabled"
+        min_level, "notifications enabled"
     );
     Some(tx)
 }
@@ -118,7 +128,12 @@ fn run(min_level: u8, deliveries: Vec<Delivery>, rx: mpsc::Receiver<AlertNotice>
                 Delivery::Webhook { url, headers } => {
                     send_webhook(url, headers, &body);
                 }
-                Delivery::Ntfy { url, topic, token, priority } => {
+                Delivery::Ntfy {
+                    url,
+                    topic,
+                    token,
+                    priority,
+                } => {
                     send_ntfy(url, topic, token.as_deref(), *priority, &notice, &body);
                 }
                 Delivery::Mqtt(tx) => {
@@ -206,7 +221,10 @@ async fn mqtt_task(
     let (host, port) = match parse_mqtt_url(&url) {
         Some(hp) => hp,
         None => {
-            warn!(url, "invalid mqtt url (want mqtt://host[:port]); channel disabled");
+            warn!(
+                url,
+                "invalid mqtt url (want mqtt://host[:port]); channel disabled"
+            );
             return;
         }
     };
@@ -307,9 +325,18 @@ mod tests {
 
     #[test]
     fn mqtt_url_parsing() {
-        assert_eq!(parse_mqtt_url("mqtt://10.0.0.5:1883"), Some(("10.0.0.5".into(), 1883)));
-        assert_eq!(parse_mqtt_url("mqtt://broker.local"), Some(("broker.local".into(), 1883)));
-        assert_eq!(parse_mqtt_url("mqtt://broker.local:18883/ignored"), Some(("broker.local".into(), 18883)));
+        assert_eq!(
+            parse_mqtt_url("mqtt://10.0.0.5:1883"),
+            Some(("10.0.0.5".into(), 1883))
+        );
+        assert_eq!(
+            parse_mqtt_url("mqtt://broker.local"),
+            Some(("broker.local".into(), 1883))
+        );
+        assert_eq!(
+            parse_mqtt_url("mqtt://broker.local:18883/ignored"),
+            Some(("broker.local".into(), 18883))
+        );
         assert_eq!(parse_mqtt_url("tcp://h:123"), Some(("h".into(), 123)));
         // No TLS support on purpose:
         assert_eq!(parse_mqtt_url("mqtts://h:8883"), None);
@@ -380,11 +407,17 @@ mod tests {
             token = "abc123"
         "#;
         let cfg: crate::config::ServerConfig = toml::from_str(raw).unwrap();
-        assert!(cfg.notifications.enabled(), "channels lost: {:?}", cfg.notifications);
+        assert!(
+            cfg.notifications.enabled(),
+            "channels lost: {:?}",
+            cfg.notifications
+        );
         assert_eq!(cfg.notifications.channels.len(), 2);
         assert_eq!(cfg.notifications.min_level, 99);
         match &cfg.notifications.channels[1] {
-            NotifyChannel::Ntfy { url, topic, token, .. } => {
+            NotifyChannel::Ntfy {
+                url, topic, token, ..
+            } => {
                 assert_eq!(url, "http://127.0.0.1:19456/ntfy");
                 assert_eq!(topic, "sentinel");
                 assert_eq!(token.as_deref(), Some("abc123"));

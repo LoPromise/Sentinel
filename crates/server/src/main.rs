@@ -3,8 +3,8 @@
 //! Two listeners:
 //!   * agent port  — mTLS (server + client certs from the sentinel CA), NDJSON telemetry
 //!   * API port    — HTTPS (enrollment + REST + built-in dashboard)
-mod agent_port;
 mod advisory;
+mod agent_port;
 mod anomaly;
 mod api;
 mod auth;
@@ -13,8 +13,8 @@ mod config;
 mod db;
 mod debsecan;
 mod dpkgver;
-mod nvd;
 mod notify;
+mod nvd;
 mod rules;
 mod sca;
 mod scanner;
@@ -27,11 +27,11 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use uuid::Uuid;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio_rustls::server::TlsAcceptor;
 use tracing::info;
+use uuid::Uuid;
 
 use certs::Pki;
 use config::ServerConfig;
@@ -82,7 +82,11 @@ strings = []
 "#;
 
 #[derive(Parser, Debug)]
-#[command(name = "sentinel-server", version, about = "Sentinel security server (Wazuh replacement)")]
+#[command(
+    name = "sentinel-server",
+    version,
+    about = "Sentinel security server (Wazuh replacement)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -192,23 +196,61 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Run { config, data_dir, agent_listen, api_listen, scan_engine } => {
-            run(config, data_dir, agent_listen, api_listen, scan_engine).await
-        }
-        Cmd::NewKey { config, data_dir, uses } => new_key(config, data_dir, uses),
-        Cmd::CheckRules { rules_dir, config, data_dir } => check_rules(rules_dir, config, data_dir),
-        Cmd::RefreshFeeds { config, data_dir, suites, nvd_file, nvd_url, no_nvd, debsecan_file, debsecan_url } => {
-            let healthy = refresh_feeds(config, data_dir, suites, nvd_file, nvd_url, no_nvd, debsecan_file, debsecan_url)?;
+        Cmd::Run {
+            config,
+            data_dir,
+            agent_listen,
+            api_listen,
+            scan_engine,
+        } => run(config, data_dir, agent_listen, api_listen, scan_engine).await,
+        Cmd::NewKey {
+            config,
+            data_dir,
+            uses,
+        } => new_key(config, data_dir, uses),
+        Cmd::CheckRules {
+            rules_dir,
+            config,
+            data_dir,
+        } => check_rules(rules_dir, config, data_dir),
+        Cmd::RefreshFeeds {
+            config,
+            data_dir,
+            suites,
+            nvd_file,
+            nvd_url,
+            no_nvd,
+            debsecan_file,
+            debsecan_url,
+        } => {
+            let healthy = refresh_feeds(
+                config,
+                data_dir,
+                suites,
+                nvd_file,
+                nvd_url,
+                no_nvd,
+                debsecan_file,
+                debsecan_url,
+            )?;
             if !healthy {
                 std::process::exit(1);
             }
             Ok(())
         }
-        Cmd::Cves { config, data_dir, agent_id, dpkg_status, suites } => {
-            cves_cmd(config, data_dir, agent_id, dpkg_status, suites)
-        }
+        Cmd::Cves {
+            config,
+            data_dir,
+            agent_id,
+            dpkg_status,
+            suites,
+        } => cves_cmd(config, data_dir, agent_id, dpkg_status, suites),
         Cmd::HashPassword => hash_password_cmd(),
-        Cmd::Backup { dest, config, data_dir } => backup_cmd(dest, config, data_dir),
+        Cmd::Backup {
+            dest,
+            config,
+            data_dir,
+        } => backup_cmd(dest, config, data_dir),
     }
 }
 
@@ -217,7 +259,9 @@ async fn main() -> Result<()> {
 fn hash_password_cmd() -> Result<()> {
     use std::io::{IsTerminal, Read};
     let pw = if std::io::stdin().is_terminal() {
-        rpassword::prompt_password("Password: ")?.trim_end_matches('\n').to_string()
+        rpassword::prompt_password("Password: ")?
+            .trim_end_matches('\n')
+            .to_string()
     } else {
         let mut buf = String::new();
         std::io::stdin().read_to_string(&mut buf)?;
@@ -274,7 +318,10 @@ async fn run(
         for e in &report.errors {
             eprintln!("rules error: {e}");
         }
-        bail!("rule set has {} error(s) — refusing to start", report.errors.len());
+        bail!(
+            "rule set has {} error(s) — refusing to start",
+            report.errors.len()
+        );
     }
     for w in &report.warnings {
         info!("rules warning: {w}");
@@ -292,9 +339,8 @@ async fn run(
     // G3: scan engine — CLI flag wins over [malware] scan_engine (which
     // falls back to auto with a warning when unparseable).
     let engine = match scan_engine.as_deref().map(str::trim) {
-        Some(s) if !s.is_empty() => scanner::ScanEngine::parse(s).with_context(|| {
-            format!("unknown scan engine {s:?} (auto | yara-x | libyara)")
-        })?,
+        Some(s) if !s.is_empty() => scanner::ScanEngine::parse(s)
+            .with_context(|| format!("unknown scan engine {s:?} (auto | yara-x | libyara)"))?,
         _ => match scanner::ScanEngine::parse(&cfg.malware.scan_engine) {
             Some(e) => e,
             None => {
@@ -347,6 +393,18 @@ async fn run(
     // --- database + batched writer ---
     let db_path = cfg.data_dir.join("sentinel.db");
     let conn = db::open(&db_path)?;
+    // M8: bootstrap the users table from [auth] — first start only; after
+    // that the DB is canonical and the config hashes are the login fallback.
+    match db::seed_users_from_config(
+        &conn,
+        cfg.auth.admin_password_hash.as_deref(),
+        cfg.auth.viewer_password_hash.as_deref(),
+        db::now_ms(),
+    ) {
+        Ok(0) => {}
+        Ok(n) => info!("users: seeded {n} user(s) from [auth] config"),
+        Err(e) => tracing::warn!("user seed failed: {e:#}"),
+    }
     let db = Arc::new(Mutex::new(conn));
     let (db_tx, db_rx) = mpsc::channel::<db::DbWrite>(2048);
     // M5-3: alert notifications. None when no channels are configured, in
@@ -359,7 +417,9 @@ async fn run(
     let anomaly_engine = Arc::new(Mutex::new(anomaly::AnomalyEngine::new(cfg.anomaly.clone())));
     {
         let rows = {
-            let conn = db.lock().map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+            let conn = db
+                .lock()
+                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
             db::load_anomaly_rows(&conn)?
         };
         let mut rates = Vec::new();
@@ -461,7 +521,8 @@ async fn run(
         let mut shutdown = shutdown_rx.clone();
         let rc = cfg.retention.clone();
         tokio::spawn(async move {
-            let mut sweep = tokio::time::interval(Duration::from_secs(rc.sweep_interval_secs.max(1)));
+            let mut sweep =
+                tokio::time::interval(Duration::from_secs(rc.sweep_interval_secs.max(1)));
             let mut ckpt =
                 tokio::time::interval(Duration::from_secs(rc.checkpoint_interval_secs.max(1)));
             loop {
@@ -502,7 +563,8 @@ async fn run(
         .await
         .with_context(|| format!("binding api port {}", cfg.api_listen))?;
     let api_addr: SocketAddr = api_listener.local_addr()?;
-    let tls_listener = tls_listener::TlsListener::new(api_listener, TlsAcceptor::from(Arc::new(api_tls)));
+    let tls_listener =
+        tls_listener::TlsListener::new(api_listener, TlsAcceptor::from(Arc::new(api_tls)));
     let app = api::router(api::ApiState {
         db: Arc::clone(&db),
         pki: Arc::clone(&pki),
@@ -609,8 +671,7 @@ fn install_default_policies(policies_dir: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(policies_dir)?;
     let pol = policies_dir.join("cis-lite.yaml");
     if !pol.exists() {
-        std::fs::write(&pol, DEFAULT_SCA)
-            .with_context(|| format!("writing {}", pol.display()))?;
+        std::fs::write(&pol, DEFAULT_SCA).with_context(|| format!("writing {}", pol.display()))?;
     }
     Ok(())
 }
@@ -731,7 +792,9 @@ fn default_suites(suites: Vec<String>) -> Vec<String> {
 /// ureq caps convenience body readers at 10 MB by default; the NVD feed can
 /// exceed that, so raise the limit explicitly.
 fn http_get_vec(url: &str, limit_mb: u64) -> Result<Vec<u8>> {
-    let mut resp = ureq::get(url).call().with_context(|| format!("GET {url}"))?;
+    let mut resp = ureq::get(url)
+        .call()
+        .with_context(|| format!("GET {url}"))?;
     let bytes = resp
         .body_mut()
         .with_config()
@@ -788,7 +851,11 @@ fn refresh_feeds(
                     Ok(n) => {
                         debsecan_total += n;
                         eprintln!("debsecan: {n} vulnerabilities stored for {suite}");
-                        advisory::set_feed_meta(&conn, "debsecan_refreshed_ms", &now_ms().to_string())?;
+                        advisory::set_feed_meta(
+                            &conn,
+                            "debsecan_refreshed_ms",
+                            &now_ms().to_string(),
+                        )?;
                         advisory::set_feed_meta(&conn, "debsecan_rows", &n.to_string())?;
                     }
                     Err(e) => record_feed_error(
@@ -820,7 +887,10 @@ fn refresh_feeds(
                     nvd_stored = n;
                     advisory::set_feed_meta(&conn, "nvd_refreshed_ms", &now_ms().to_string())?;
                     advisory::set_feed_meta(&conn, "nvd_rows", &n.to_string())?;
-                    eprintln!("nvd: {n} CVEs stored ({} rejected skipped)", parsed.rejected);
+                    eprintln!(
+                        "nvd: {n} CVEs stored ({} rejected skipped)",
+                        parsed.rejected
+                    );
                 }
                 Err(e) => record_feed_error(&mut conn, "nvd", &format!("{e:#}"), &mut errors),
             },
@@ -853,7 +923,12 @@ fn refresh_feeds(
 /// Record one feed failure: stderr (cron mail = the admin alert), feed_meta
 /// (audit trail, surfaced by the CVE API) and the caller's error list. The
 /// stored rows are untouched — they are the last-good.
-fn record_feed_error(conn: &mut rusqlite::Connection, label: &str, msg: &str, errors: &mut Vec<String>) {
+fn record_feed_error(
+    conn: &mut rusqlite::Connection,
+    label: &str,
+    msg: &str,
+    errors: &mut Vec<String>,
+) {
     eprintln!("{label}: FAILED — keeping last-good: {msg}");
     let _ = advisory::set_feed_meta(conn, "feed_error", &format!("{label}: {msg}"));
     let _ = advisory::set_feed_meta(conn, "feed_error_ms", &now_ms().to_string());
@@ -904,9 +979,8 @@ fn fetch_nvd(file: &Option<PathBuf>, url: &Option<String>) -> Result<nvd::NvdPar
             });
             eprintln!("downloading {url} ...");
             let bytes = http_get_vec(&url, 256)?;
-            let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::new(std::io::Cursor::new(
-                bytes,
-            )));
+            let mut gz =
+                flate2::read::GzDecoder::new(std::io::BufReader::new(std::io::Cursor::new(bytes)));
             let mut s = String::new();
             std::io::Read::read_to_string(&mut gz, &mut s).context("decompressing NVD feed")?;
             nvd::parse_nvd_feed(std::io::Cursor::new(s))
@@ -1066,7 +1140,8 @@ mod refresh_tests {
     );
 
     fn workdir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sentinel-refresh-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-refresh-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -1122,7 +1197,10 @@ mod refresh_tests {
         assert!(!refresh(&dir, &feed, None));
         assert_eq!(rows(&dir), 3, "last-good must survive a 0-row feed");
         let err = feed_meta(&dir, "feed_error").unwrap();
-        assert!(err.contains("trixie") && err.contains("0 vulnerabilities"), "{err}");
+        assert!(
+            err.contains("trixie") && err.contains("0 vulnerabilities"),
+            "{err}"
+        );
         assert!(feed_meta(&dir, "feed_error_ms").is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1146,7 +1224,10 @@ mod refresh_tests {
         std::fs::write(&feed, FEED_3).unwrap();
         assert!(refresh(&dir, &feed, None));
         std::fs::write(&feed, FEED_1).unwrap();
-        assert!(refresh(&dir, &feed, None), "a >50% drop is a warning, not a rejection");
+        assert!(
+            refresh(&dir, &feed, None),
+            "a >50% drop is a warning, not a rejection"
+        );
         assert_eq!(rows(&dir), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -20,7 +20,11 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(name = "sentinel-agent", version, about = "Sentinel security agent (Wazuh replacement)")]
+#[command(
+    name = "sentinel-agent",
+    version,
+    about = "Sentinel security agent (Wazuh replacement)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -55,7 +59,12 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Enroll { server, ca_cert, enroll_key, config } => {
+        Cmd::Enroll {
+            server,
+            ca_cert,
+            enroll_key,
+            config,
+        } => {
             let cfg = enroll::enroll(&server, &ca_cert, &enroll_key, &config).await?;
             println!("enrolled as agent {}", cfg.agent_id);
             println!("config written to {}", config.display());

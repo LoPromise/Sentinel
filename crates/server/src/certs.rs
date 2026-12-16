@@ -48,8 +48,7 @@ impl Pki {
     }
 
     fn generate(dir: &Path, server_names: &[String]) -> Result<Self> {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("creating pki dir {}", dir.display()))?;
+        fs::create_dir_all(dir).with_context(|| format!("creating pki dir {}", dir.display()))?;
 
         // --- CA (self-signed, allowed to sign certs) ---
         let ca_key = KeyPair::generate().context("generating CA key")?;
@@ -108,15 +107,11 @@ impl Pki {
         let key = KeyPair::generate().context("generating agent key")?;
         let key_pem = key.serialize_pem();
         let mut params = CertificateParams::new(Vec::<String>::new())?;
-        params
-            .distinguished_name
-            .push(DnType::CommonName, agent_id);
+        params.distinguished_name.push(DnType::CommonName, agent_id);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.use_authority_key_identifier_extension = true;
-        let issuer = Issuer::from_ca_cert_pem(
-            &self.ca_cert_pem,
-            KeyPair::from_pem(&self.ca_key_pem)?,
-        )?;
+        let issuer =
+            Issuer::from_ca_cert_pem(&self.ca_cert_pem, KeyPair::from_pem(&self.ca_key_pem)?)?;
         let cert_pem = params.signed_by(&key, &issuer)?.pem();
         Ok((cert_pem, key_pem))
     }

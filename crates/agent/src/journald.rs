@@ -190,7 +190,10 @@ mod tests {
         let e = serde_json::json!({"MESSAGE": "m"});
         assert_eq!(syslog_line(&e).as_deref(), Some("m"));
         // No MESSAGE at all: nothing for the decoders.
-        assert_eq!(syslog_line(&serde_json::json!({"SYSLOG_IDENTIFIER": "x"})), None);
+        assert_eq!(
+            syslog_line(&serde_json::json!({"SYSLOG_IDENTIFIER": "x"})),
+            None
+        );
     }
 
     #[test]
@@ -337,10 +340,7 @@ mod tests {
             eprintln!("SKIP: journalctl not usable");
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "sentinel-journald-fo-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("sentinel-journald-fo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cursor = dir.join("cursor");
@@ -354,9 +354,8 @@ mod tests {
 
         let (tx, mut rx) = mpsc::channel(64);
         let units: Vec<String> = Vec::new();
-        let handle = tokio::spawn(async move {
-            follow_once("test-agent", &units, &cursor, &tx).await
-        });
+        let handle =
+            tokio::spawn(async move { follow_once("test-agent", &units, &cursor, &tx).await });
 
         let mut emit = match Command::new("systemd-cat")
             .args(["-t", "sentinel-selftest"])

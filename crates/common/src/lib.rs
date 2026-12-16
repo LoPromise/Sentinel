@@ -266,7 +266,9 @@ mod tests {
         };
         let s = serde_json::to_string(&chunk).unwrap();
         assert!(s.contains("\"type\":\"scan_chunk\""));
-        let done = AgentMsg::ScanComplete { scan_id: "s1".into() };
+        let done = AgentMsg::ScanComplete {
+            scan_id: "s1".into(),
+        };
         let s = serde_json::to_string(&done).unwrap();
         assert!(s.contains("\"type\":\"scan_complete\""));
         let verdict = ServerMsg::ScanVerdict {

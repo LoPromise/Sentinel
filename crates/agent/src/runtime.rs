@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use sentinel_common::{AgentMsg, ArCommand, Event, PROTOCOL_VERSION, ScaPolicy, ServerMsg};
+use sentinel_common::{AgentMsg, ArCommand, Event, ScaPolicy, ServerMsg, PROTOCOL_VERSION};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -157,9 +157,8 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
         let cfg_inv = cfg.clone();
         let tx = event_tx.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(
-                cfg_inv.inventory_interval_secs.max(1),
-            ));
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(cfg_inv.inventory_interval_secs.max(1)));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await; // skip the immediate first tick
             loop {
@@ -395,14 +394,16 @@ async fn session(cfg: &AgentConfig) -> Result<()> {
             }
             Ok(ServerMsg::Error { message }) => warn!("server error: {message}"),
             Ok(ServerMsg::HelloAck { .. }) => {}
-            Ok(ServerMsg::ScanVerdict { scan_id, verdict, detail }) => {
-                match verdict.as_str() {
-                    "hit" => warn!(scan_id = %scan_id, "MALWARE DETECTED: {detail}"),
-                    "error" => warn!(scan_id = %scan_id, "scan error: {detail}"),
-                    _ => info!(scan_id = %scan_id, "scan clean"),
-                }
-            }
-            Err(e) => warn!( "malformed server message: {e}"),
+            Ok(ServerMsg::ScanVerdict {
+                scan_id,
+                verdict,
+                detail,
+            }) => match verdict.as_str() {
+                "hit" => warn!(scan_id = %scan_id, "MALWARE DETECTED: {detail}"),
+                "error" => warn!(scan_id = %scan_id, "scan error: {detail}"),
+                _ => info!(scan_id = %scan_id, "scan clean"),
+            },
+            Err(e) => warn!("malformed server message: {e}"),
         }
     }
     set.shutdown().await;

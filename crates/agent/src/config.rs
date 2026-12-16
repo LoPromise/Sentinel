@@ -163,7 +163,6 @@ pub fn host_part(server: &str) -> String {
 
 /// Canonicalize a path (must exist), falling back to absolute().
 pub fn abs_existing(p: &Path) -> PathBuf {
-    p.canonicalize().unwrap_or_else(|_| {
-        std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
-    })
+    p.canonicalize()
+        .unwrap_or_else(|_| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()))
 }

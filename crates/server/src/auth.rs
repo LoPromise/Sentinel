@@ -70,6 +70,17 @@ pub fn role_for(username: &str, cfg: &crate::config::AuthConfig) -> &'static str
     }
 }
 
+/// Normalize a stored role string to the &'static str the rest of the code
+/// uses. Anything that isn't exactly "admin" degrades to "viewer" — a
+/// corrupt or future role fails closed.
+pub fn role_str(role: &str) -> &'static str {
+    if role == "admin" {
+        "admin"
+    } else {
+        "viewer"
+    }
+}
+
 /// Extract a cookie value from a Cookie header. Naive by design: exact name
 /// match, no quoted-value support — we only ever set hex tokens ourselves.
 pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -106,8 +117,7 @@ pub fn expired_cookie() -> String {
 pub fn is_public_path(path: &str) -> bool {
     matches!(
         path,
-        "/"
-            | "/app.js"
+        "/" | "/app.js"
             | "/style.css"
             | "/favicon.svg"
             | "/api/v1/health"
@@ -171,8 +181,14 @@ mod tests {
     #[test]
     fn cookie_parsing() {
         let mut h = HeaderMap::new();
-        h.insert("cookie", "other=1; sentinel_session=abc123; x=2".parse().unwrap());
-        assert_eq!(cookie_value(&h, "sentinel_session").as_deref(), Some("abc123"));
+        h.insert(
+            "cookie",
+            "other=1; sentinel_session=abc123; x=2".parse().unwrap(),
+        );
+        assert_eq!(
+            cookie_value(&h, "sentinel_session").as_deref(),
+            Some("abc123")
+        );
         assert_eq!(cookie_value(&h, "missing"), None);
         let empty = HeaderMap::new();
         assert_eq!(cookie_value(&empty, "sentinel_session"), None);
@@ -202,16 +218,22 @@ mod tests {
         let th = token_hash(&token);
 
         // unknown token
-        assert!(crate::db::session_lookup(&conn, &th, now).unwrap().is_none());
+        assert!(crate::db::session_lookup(&conn, &th, now)
+            .unwrap()
+            .is_none());
 
         // create -> lookup
         crate::db::create_session(&conn, &th, "admin", now, 3600).unwrap();
-        let (user, created) = crate::db::session_lookup(&conn, &th, now + 1000).unwrap().unwrap();
+        let (user, created) = crate::db::session_lookup(&conn, &th, now + 1000)
+            .unwrap()
+            .unwrap();
         assert_eq!(user, "admin");
         assert_eq!(created, now as i64);
 
         // expired -> gone (and pruned); 3600 s ttl = 3_600_000 ms
-        assert!(crate::db::session_lookup(&conn, &th, now + 3_600_001).unwrap().is_none());
+        assert!(crate::db::session_lookup(&conn, &th, now + 3_600_001)
+            .unwrap()
+            .is_none());
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
             .unwrap();
@@ -220,7 +242,9 @@ mod tests {
         // revoke
         crate::db::create_session(&conn, &th, "viewer", now, 3600).unwrap();
         crate::db::revoke_session(&conn, &th).unwrap();
-        assert!(crate::db::session_lookup(&conn, &th, now).unwrap().is_none());
+        assert!(crate::db::session_lookup(&conn, &th, now)
+            .unwrap()
+            .is_none());
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

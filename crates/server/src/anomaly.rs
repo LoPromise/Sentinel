@@ -24,8 +24,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
 use sentinel_common::Event;
+use serde::{Deserialize, Serialize};
 
 /// Which server-time bucket an event belongs to.
 #[inline]
@@ -323,7 +323,10 @@ impl AnomalyEngine {
         for agent in agents {
             if let Some(state) = self.agents.get(&agent) {
                 if let Ok(doc) = serde_json::to_value(state) {
-                    docs.push(PersistedDoc { agent_id: agent, doc });
+                    docs.push(PersistedDoc {
+                        agent_id: agent,
+                        doc,
+                    });
                 }
             }
         }
@@ -470,18 +473,12 @@ impl AnomalyEngine {
                     "{renames} file renames within {}s (ransomware-shaped activity)",
                     self.cfg.fim_window_ms / 1000
                 ),
-                ));
+            ));
             w.last_rename_ms = now_ms;
         }
     }
 
-    fn inventory_event(
-        &mut self,
-        agent_id: &str,
-        ev: &Event,
-        now_ms: u64,
-        out: &mut Vec<Finding>,
-    ) {
+    fn inventory_event(&mut self, agent_id: &str, ev: &Event, now_ms: u64, out: &mut Vec<Finding>) {
         let state = self.agents.entry(agent_id.to_string()).or_default();
 
         // Kernel release drift.
@@ -535,10 +532,7 @@ impl AnomalyEngine {
             .and_then(|p| p.get("processes"))
             .and_then(|s| s.as_array())
         {
-            let set = self
-                .proc_index
-                .entry(agent_id.to_string())
-                .or_default();
+            let set = self.proc_index.entry(agent_id.to_string()).or_default();
             for p in procs {
                 let cmdline = p.get("cmdline").and_then(|v| v.as_str()).unwrap_or("");
                 let comm = p.get("comm").and_then(|v| v.as_str()).unwrap_or("");
@@ -585,13 +579,9 @@ impl AnomalyEngine {
 fn eval_bucket(s: &mut RateStream, cfg: &AnomalyConfig, now_ms: u64) -> Option<Finding> {
     let x = s.count as f64;
     let mut finding = None;
-    let cooled = s.last_alert_ms == 0
-        || now_ms.saturating_sub(s.last_alert_ms) >= 5 * cfg.bucket_ms;
-    if s.samples >= cfg.warmup_buckets
-        && x >= cfg.min_count as f64
-        && x > s.mu
-        && cooled
-    {
+    let cooled =
+        s.last_alert_ms == 0 || now_ms.saturating_sub(s.last_alert_ms) >= 5 * cfg.bucket_ms;
+    if s.samples >= cfg.warmup_buckets && x >= cfg.min_count as f64 && x > s.mu && cooled {
         let var = (s.m2 - s.mu * s.mu).max(0.0);
         let z;
         let alert = if var <= 1e-9 {
@@ -657,17 +647,32 @@ mod tests {
         let mut e = AnomalyEngine::new(cfg());
         // Two quiet buckets to build the baseline.
         for t in [0, 1000] {
-            e.ingest("agent1", &ev("log", json!({"path": "/var/log/sshd.log", "line": "x"})), t);
+            e.ingest(
+                "agent1",
+                &ev("log", json!({"path": "/var/log/sshd.log", "line": "x"})),
+                t,
+            );
             e.tick(t);
         }
         // Burst: 5 events in one bucket.
         let mut findings = Vec::new();
         for t in [2000, 2010, 2020, 2030, 2040] {
-            findings = e.ingest("agent1", &ev("log", json!({"path": "/var/log/sshd.log", "line": "x"})), t);
+            findings = e.ingest(
+                "agent1",
+                &ev("log", json!({"path": "/var/log/sshd.log", "line": "x"})),
+                t,
+            );
         }
         findings.extend(e.tick(3000));
-        let rates: Vec<_> = findings.iter().filter(|f| f.check == "rate_anomaly").collect();
-        assert_eq!(rates.len(), 1, "expected one rate_anomaly, got {findings:?}");
+        let rates: Vec<_> = findings
+            .iter()
+            .filter(|f| f.check == "rate_anomaly")
+            .collect();
+        assert_eq!(
+            rates.len(),
+            1,
+            "expected one rate_anomaly, got {findings:?}"
+        );
         assert!(rates[0].msg.contains("5 events"));
     }
 
@@ -692,10 +697,18 @@ mod tests {
             e.tick(t);
         }
         // 2 events: below min_count=3 even though it's a huge spike.
-        let f = e.ingest("agent1", &ev("log", json!({"path": "/p", "line": "x"})), 3000);
+        let f = e.ingest(
+            "agent1",
+            &ev("log", json!({"path": "/p", "line": "x"})),
+            3000,
+        );
         e.tick(3500);
         assert!(f.is_empty());
-        let f2 = e.ingest("agent1", &ev("log", json!({"path": "/p", "line": "x"})), 4000);
+        let f2 = e.ingest(
+            "agent1",
+            &ev("log", json!({"path": "/p", "line": "x"})),
+            4000,
+        );
         assert!(f2.is_empty());
     }
 
@@ -725,12 +738,19 @@ mod tests {
             login_min_samples: 2,
             ..Default::default()
         });
-        let login = |u: &str| ev("log", json!({"path": "/auth.log", "line": format!("Accepted password for {u} from 10.0.0.9 port 5 ssh2")}));
+        let login = |u: &str| {
+            ev(
+                "log",
+                json!({"path": "/auth.log", "line": format!("Accepted password for {u} from 10.0.0.9 port 5 ssh2")}),
+            )
+        };
         // First user: baseline, silent.
         assert!(e.ingest("agent1", &login("alice"), 1_000_000).is_empty());
         // Second distinct user: novelty.
         let f = e.ingest("agent1", &login("mallory"), 1_001_000);
-        assert!(f.iter().any(|x| x.check == "new_login_user" && x.msg.contains("mallory")));
+        assert!(f
+            .iter()
+            .any(|x| x.check == "new_login_user" && x.msg.contains("mallory")));
         // Repeat of a known user: silent.
         let f = e.ingest("agent1", &login("alice"), 1_002_000);
         assert!(!f.iter().any(|x| x.check == "new_login_user"));
@@ -741,7 +761,9 @@ mod tests {
             e.ingest("agent1", &login("bob"), ts);
         }
         let f = e.ingest("agent1", &login("bob"), 10 * 3_600_000 + 5000); // 10:00 UTC
-        assert!(f.iter().any(|x| x.check == "unusual_login_hour" && x.msg.contains("bob")));
+        assert!(f
+            .iter()
+            .any(|x| x.check == "unusual_login_hour" && x.msg.contains("bob")));
     }
 
     #[test]
@@ -782,9 +804,9 @@ mod tests {
         assert!(checks.contains(&"new_listening_port"));
         assert!(checks.contains(&"proc_suspicious_path"));
         assert!(checks.contains(&"process_novelty")); // /usr/bin/bash is new too
-        // Same inventory again: only the suspicious /tmp path re-fires
-        // (novelty/ports/kernel are remembered; suspicious paths alert on
-        // every sighting — the rules layer dedups them by message).
+                                                      // Same inventory again: only the suspicious /tmp path re-fires
+                                                      // (novelty/ports/kernel are remembered; suspicious paths alert on
+                                                      // every sighting — the rules layer dedups them by message).
         let f2 = e.ingest(
             "agent1",
             &inv(json!({

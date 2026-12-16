@@ -64,7 +64,10 @@ pub async fn run_loop(cfg: AgentConfig, tx: mpsc::Sender<Event>) {
     let writable: Vec<PathBuf> = if cfg.rootcheck_writable_paths.is_empty() {
         DEFAULT_WRITABLE_PATHS.iter().map(PathBuf::from).collect()
     } else {
-        cfg.rootcheck_writable_paths.iter().map(PathBuf::from).collect()
+        cfg.rootcheck_writable_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect()
     };
 
     let mut baseline = load_baseline(&state_path);
@@ -78,7 +81,8 @@ pub async fn run_loop(cfg: AgentConfig, tx: mpsc::Sender<Event>) {
             let sp = state_path.clone();
             let base = baseline.clone();
             let first = first_run;
-            tokio::task::spawn_blocking(move || run_checks(&aid, &dirs, &wpaths, &sp, base, first)).await
+            tokio::task::spawn_blocking(move || run_checks(&aid, &dirs, &wpaths, &sp, base, first))
+                .await
         };
         let (findings, new_baseline) = match work {
             Ok(r) => r,
@@ -126,7 +130,11 @@ fn run_checks(
     findings.extend(suid_findings);
     findings.extend(world_writable_findings(agent_id, writable));
     save_baseline(state_path, &new_baseline);
-    info!(agent = agent_id, findings = findings.len(), "rootcheck pass complete");
+    info!(
+        agent = agent_id,
+        findings = findings.len(),
+        "rootcheck pass complete"
+    );
     (findings, new_baseline)
 }
 
@@ -296,7 +304,12 @@ fn suid_findings(
         for h in &hits {
             entries.insert(
                 h.path.clone(),
-                Entry { size: h.size, mtime: h.mtime, mode: h.mode, hash: hash_file(Path::new(&h.path)).unwrap_or_default() },
+                Entry {
+                    size: h.size,
+                    mtime: h.mtime,
+                    mode: h.mode,
+                    hash: hash_file(Path::new(&h.path)).unwrap_or_default(),
+                },
             );
         }
         out.push(finding(
@@ -313,7 +326,12 @@ fn suid_findings(
                 out.push(finding(
                     agent_id,
                     "suid_added",
-                    &format!("{} (mode {:04o}, {} bytes)", h.path, h.mode & 0o7777, h.size),
+                    &format!(
+                        "{} (mode {:04o}, {} bytes)",
+                        h.path,
+                        h.mode & 0o7777,
+                        h.size
+                    ),
                 ));
                 Entry {
                     size: h.size,
@@ -336,7 +354,11 @@ fn suid_findings(
                     size: h.size,
                     mtime: h.mtime,
                     mode: h.mode,
-                    hash: if new_hash.is_empty() { old.hash.clone() } else { new_hash },
+                    hash: if new_hash.is_empty() {
+                        old.hash.clone()
+                    } else {
+                        new_hash
+                    },
                 }
             }
             Some(old) => old.clone(), // unchanged: keep the stored hash, no re-read
@@ -450,7 +472,12 @@ mod tests {
         let mut b = Baseline::default();
         b.entries.insert(
             "/usr/bin/x".into(),
-            Entry { size: 10, mtime: 20, mode: 0o4755, hash: "abc".into() },
+            Entry {
+                size: 10,
+                mtime: 20,
+                mode: 0o4755,
+                hash: "abc".into(),
+            },
         );
         save_baseline(&path, &b);
         let loaded = load_baseline(&path);
@@ -502,7 +529,10 @@ mod tests {
         std::fs::set_permissions(&b, p2).unwrap();
 
         let (findings, baseline2) = suid_findings("a1", &[dir.clone()], baseline, false);
-        let checks: Vec<&str> = findings.iter().map(|f| f.payload["check"].as_str().unwrap()).collect();
+        let checks: Vec<&str> = findings
+            .iter()
+            .map(|f| f.payload["check"].as_str().unwrap())
+            .collect();
         assert!(checks.contains(&"suid_added"), "{checks:?}");
         assert!(checks.contains(&"suid_removed"), "{checks:?}");
         assert_eq!(baseline2.entries.len(), 1);
@@ -526,8 +556,14 @@ mod tests {
         std::fs::write(&f, b"content").unwrap(); // same bytes, new mtime
 
         let (findings, _) = suid_findings("a1", &[dir.clone()], baseline, false);
-        let checks: Vec<&str> = findings.iter().map(|x| x.payload["check"].as_str().unwrap()).collect();
-        assert!(!checks.contains(&"suid_modified"), "touch must not alert: {checks:?}");
+        let checks: Vec<&str> = findings
+            .iter()
+            .map(|x| x.payload["check"].as_str().unwrap())
+            .collect();
+        assert!(
+            !checks.contains(&"suid_modified"),
+            "touch must not alert: {checks:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -547,7 +583,10 @@ mod tests {
 
         let findings = world_writable_findings("a1", &[dir.clone()]);
         assert_eq!(findings.len(), 1);
-        assert!(findings[0].payload["msg"].as_str().unwrap().contains("cronfile"));
+        assert!(findings[0].payload["msg"]
+            .as_str()
+            .unwrap()
+            .contains("cronfile"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

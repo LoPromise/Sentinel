@@ -53,9 +53,18 @@ pub async fn enroll(
             parsed.error.unwrap_or_else(|| "unknown reason".into())
         );
     }
-    let agent_id = parsed.agent_id.clone().context("server returned no agent_id")?;
-    let cert_pem = parsed.cert_pem.clone().context("server returned no cert_pem")?;
-    let key_pem = parsed.key_pem.clone().context("server returned no key_pem")?;
+    let agent_id = parsed
+        .agent_id
+        .clone()
+        .context("server returned no agent_id")?;
+    let cert_pem = parsed
+        .cert_pem
+        .clone()
+        .context("server returned no cert_pem")?;
+    let key_pem = parsed
+        .key_pem
+        .clone()
+        .context("server returned no key_pem")?;
 
     // Persist identity next to the config file, named after the config stem
     // so multiple agents can share one directory without clobbering each
@@ -122,7 +131,12 @@ fn write_file(path: &Path, content: &str, secret: bool) -> Result<()> {
 }
 
 /// Minimal HTTP/1.1 POST with a JSON body; returns the response body.
-async fn http_post_json<S>(mut stream: S, host: &str, path: &str, body: &serde_json::Value) -> Result<Vec<u8>>
+async fn http_post_json<S>(
+    mut stream: S,
+    host: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<Vec<u8>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {

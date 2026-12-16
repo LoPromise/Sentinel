@@ -186,6 +186,7 @@ async function loadView() {
     else if (hash.startsWith("#/sca/")) await pageScaDetail(view, decodeURIComponent(hash.slice(6)));
     else if (hash === "#/sca") await pageSca(view);
     else if (hash === "#/ar") await pageAR(view);
+    else if (hash === "#/users") await pageUsers(view);
     else if (hash === "#/settings") await pageSettings(view);
     else view.innerHTML = "<h1>404</h1><p>unknown route <code>" + esc(hash) + "</code></p>";
   } catch (e) {
@@ -601,6 +602,97 @@ async function pageAR(view) {
       } catch (e) { alert(e.message); }
     };
   }
+}
+
+async function pageUsers(view) {
+  setActiveNav("users");
+  const admin = isAdmin();
+  let top = "";
+  if (admin) {
+    const data = await api("/api/v1/users").catch(() => null);
+    const users = data ? data.users : null;
+    top = "<h2>Users</h2>" +
+      (users
+        ? "<table><tr><th>username</th><th>role</th><th>created</th><th></th></tr>" +
+          users.map((u) =>
+            "<tr><td class='mono'>" + esc(u.username) +
+              (u.username === state.me.username ? " <span class='dim'>(you)</span>" : "") + "</td>" +
+            "<td>" + esc(u.role) + "</td>" +
+            "<td class='mono'>" + esc(fmtTime(u.created_ms)) + "</td>" +
+            "<td><button data-pw='" + esc(u.username) + "'>password</button> " +
+            (u.username === state.me.username ? "" : "<button class='danger' data-del='" + esc(u.username) + "'>delete</button>") +
+            "</td></tr>"
+          ).join("") + "</table>"
+        : "<p class='err'>could not load users</p>") +
+      "<div class='filters'>" +
+        "<label>username <input id='u-name' size='16' placeholder='e.g. heinrich'></label>" +
+        "<label>password <input id='u-pass' type='password' placeholder='min 8 chars'></label>" +
+        "<label>role <select id='u-role'><option value='viewer'>viewer</option><option value='admin'>admin</option></select></label>" +
+        "<button id='u-new' class='primary'>Create user</button>" +
+        "<span class='dim' style='font-size:12px;align-self:center'>username: 2..=32 chars of [A-Za-z0-9._-]</span>" +
+      "</div>";
+  } else {
+    top = "<h2>Users</h2><p class='dim'>read-only role — user management requires admin</p>";
+  }
+
+  view.innerHTML =
+    "<h1>Users</h1>" + top +
+    "<h2>Change my password</h2>" +
+    "<div class='filters'>" +
+      "<label>current <input id='p-cur' type='password'></label>" +
+      "<label>new <input id='p-new' type='password'></label>" +
+      "<label>repeat <input id='p-rep' type='password'></label>" +
+      "<button id='p-go' class='primary'>Change password</button>" +
+      "<span id='p-msg' class='dim' style='align-self:center'></span>" +
+    "</div>";
+
+  if (admin) {
+    const nb = $("#u-new");
+    if (nb) nb.onclick = async () => {
+      try {
+        await api("/api/v1/users", {
+          method: "POST",
+          body: { username: $("#u-name").value.trim(), password: $("#u-pass").value, role: $("#u-role").value },
+        });
+        loadView();
+      } catch (e) { alert(e.message); }
+    };
+    $$("[data-pw]").forEach((b) => {
+      b.onclick = async () => {
+        const pw = prompt("New password for " + b.dataset.pw + " (min 8 chars):");
+        if (pw === null) return;
+        try {
+          await api("/api/v1/users/" + encodeURIComponent(b.dataset.pw) + "/password", {
+            method: "POST", body: { password: pw },
+          });
+          alert("password set");
+        } catch (e) { alert(e.message); }
+      };
+    });
+    $$("[data-del]").forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm("Delete user " + b.dataset.del + "?")) return;
+        try {
+          await api("/api/v1/users/" + encodeURIComponent(b.dataset.del), { method: "DELETE" });
+          loadView();
+        } catch (e) { alert(e.message); }
+      };
+    });
+  }
+  const pb = $("#p-go");
+  if (pb) pb.onclick = async () => {
+    const msg = $("#p-msg");
+    const cur = $("#p-cur").value, nw = $("#p-new").value, rep = $("#p-rep").value;
+    if (nw !== rep) { msg.textContent = "new passwords do not match"; return; }
+    try {
+      await api("/api/v1/auth/password", {
+        method: "POST",
+        body: { current_password: cur, new_password: nw },
+      });
+      msg.textContent = "password changed";
+      $("#p-cur").value = ""; $("#p-new").value = ""; $("#p-rep").value = "";
+    } catch (e) { msg.textContent = e.message; }
+  };
 }
 
 async function pageSettings(view) {

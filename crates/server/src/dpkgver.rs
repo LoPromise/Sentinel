@@ -57,11 +57,7 @@ fn verrevcmp(a: &[u8], b: &[u8]) -> Ordering {
             j += 1;
         }
         // Phase 3: walk digit runs in parallel; remember first difference.
-        while i < a.len()
-            && a[i].is_ascii_digit()
-            && j < b.len()
-            && b[j].is_ascii_digit()
-        {
+        while i < a.len() && a[i].is_ascii_digit() && j < b.len() && b[j].is_ascii_digit() {
             if first_diff == 0 {
                 first_diff = a[i] as i32 - b[j] as i32;
             }
@@ -264,25 +260,13 @@ mod tests {
     use super::*;
 
     fn lt(a: &str, b: &str) {
-        assert_eq!(
-            dpkg_vercmp(a, b),
-            Ordering::Less,
-            "expected {a} < {b}"
-        );
+        assert_eq!(dpkg_vercmp(a, b), Ordering::Less, "expected {a} < {b}");
     }
     fn gt(a: &str, b: &str) {
-        assert_eq!(
-            dpkg_vercmp(a, b),
-            Ordering::Greater,
-            "expected {a} > {b}"
-        );
+        assert_eq!(dpkg_vercmp(a, b), Ordering::Greater, "expected {a} > {b}");
     }
     fn eq(a: &str, b: &str) {
-        assert_eq!(
-            dpkg_vercmp(a, b),
-            Ordering::Equal,
-            "expected {a} == {b}"
-        );
+        assert_eq!(dpkg_vercmp(a, b), Ordering::Equal, "expected {a} == {b}");
     }
 
     #[test]
@@ -323,7 +307,7 @@ mod tests {
         lt("1.0-1", "1.0-2");
         lt("1.0-2", "1.0-10"); // numeric again
         lt("1.0-1", "1.1"); // upstream dominates revision
-        // revision splits at the LAST hyphen
+                            // revision splits at the LAST hyphen
         lt("1.0-1-1", "1.0-1-2");
         eq("1.0-1-2", "1.0-1-2");
     }
@@ -383,7 +367,7 @@ mod tests {
         assert!(is_valid_version("1.0-1"));
         assert!(is_valid_version("1.0--1")); // revision "-1" is non-empty
         assert!(is_valid_version("1:2:3")); // extra colons live in upstream
-        // invalid: bad epoch
+                                            // invalid: bad epoch
         assert!(!is_valid_version(":1.0")); // empty epoch
         assert!(!is_valid_version("::"));
         assert!(!is_valid_version("1.0:x")); // non-numeric epoch

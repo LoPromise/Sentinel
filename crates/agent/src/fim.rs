@@ -215,9 +215,16 @@ fn hash_file(path: &std::path::Path) -> Result<String> {
 
 fn save_state(map: &HashMap<String, String>) {
     let sorted: std::collections::BTreeMap<&String, &String> = map.iter().collect();
-    let v = Value::Object(sorted.into_iter().map(|(k, v)| (k.clone(), Value::String(v.to_string()))).collect());
-    if let Err(e) = std::fs::write(STATE_FILE, serde_json::to_vec_pretty(&v).unwrap_or_default())
-    {
+    let v = Value::Object(
+        sorted
+            .into_iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.to_string())))
+            .collect(),
+    );
+    if let Err(e) = std::fs::write(
+        STATE_FILE,
+        serde_json::to_vec_pretty(&v).unwrap_or_default(),
+    ) {
         tracing::warn!("FIM: cannot write {STATE_FILE}: {e}");
     }
 }

@@ -150,6 +150,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_ms);
+CREATE TABLE IF NOT EXISTS users (
+    username      TEXT PRIMARY KEY,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'viewer',
+    created_ms    INTEGER NOT NULL
+);
 ";
 
 /// One queued event row (payload already serialized to JSON text).
@@ -196,16 +202,29 @@ pub struct AlertNotice {
 
 /// Messages from the agent port / API into the writer task.
 pub enum DbWrite {
-    Events { agent_id: String, rows: Vec<StoredRow> },
-    Heartbeat { agent_id: String, ts_ms: u64, rss_kb: Option<u64> },
-    Alerts { alerts: Vec<AlertIn> },
+    Events {
+        agent_id: String,
+        rows: Vec<StoredRow>,
+    },
+    Heartbeat {
+        agent_id: String,
+        ts_ms: u64,
+        rss_kb: Option<u64>,
+    },
+    Alerts {
+        alerts: Vec<AlertIn>,
+    },
     /// Record of one completed server-side malware scan (M3).
     MalwareScan(MalwareScanIn),
     /// Persisted anomaly-detection state (M4): rate-stream baselines,
     /// per-agent documents, package snapshots. Upserted by (agent,stream,key).
-    AnomalyPersist { rows: Vec<AnomalyRow> },
+    AnomalyPersist {
+        rows: Vec<AnomalyRow>,
+    },
     /// SCA check results (M4): latest result per (agent, policy, check).
-    ScaUpsert { rows: Vec<ScaResultRow> },
+    ScaUpsert {
+        rows: Vec<ScaResultRow>,
+    },
     /// M4 (§4.8): the agent's execution report arrived — complete the row.
     /// (The request row itself is inserted directly by the API handler.)
     ArComplete {
@@ -220,7 +239,10 @@ pub enum DbWrite {
     },
     /// M6 (§4.6): delete time-series rows older than the per-table cutoffs,
     /// then hand `vacuum_pages` free pages back to the OS.
-    RetentionSweep { cutoffs: RetentionCutoffs, vacuum_pages: u64 },
+    RetentionSweep {
+        cutoffs: RetentionCutoffs,
+        vacuum_pages: u64,
+    },
     /// M6 (§4.6): `PRAGMA wal_checkpoint(TRUNCATE)` to bound the WAL.
     WalCheckpoint,
 }
@@ -366,8 +388,8 @@ pub fn open(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         fs_create_dir_all(parent)?;
     }
-    let conn = Connection::open(path)
-        .with_context(|| format!("opening sqlite db {}", path.display()))?;
+    let conn =
+        Connection::open(path).with_context(|| format!("opening sqlite db {}", path.display()))?;
     // auto_vacuum MUST be set before journal_mode: on a fresh database the
     // WAL pragma makes the file "non-empty" and a later auto_vacuum pragma
     // silently no-ops (verified on SQLite 3.53). Legacy databases (created
@@ -720,7 +742,12 @@ pub fn consume_key_and_insert_agent(
     tx.execute(
         "INSERT INTO agents(agent_id, hostname, enrolled_ms, protocol_version)
          VALUES (?1,?2,?3,?4)",
-        params![agent_id, hostname, now_ms() as i64, sentinel_common::PROTOCOL_VERSION as i64],
+        params![
+            agent_id,
+            hostname,
+            now_ms() as i64,
+            sentinel_common::PROTOCOL_VERSION as i64
+        ],
     )?;
     tx.commit()?;
     Ok(true)
@@ -765,7 +792,8 @@ pub fn recent_events(conn: &Connection, agent_id: &str, limit: i64) -> Result<Ve
             Ok(EventRow {
                 kind: r.get(0)?,
                 ts_ms: r.get(1)?,
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::String(payload)),
+                payload: serde_json::from_str(&payload)
+                    .unwrap_or(serde_json::Value::String(payload)),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -793,7 +821,8 @@ pub fn recent_events_fleet(conn: &Connection, limit: i64) -> Result<Vec<FleetEve
                 agent_id: r.get(0)?,
                 kind: r.get(1)?,
                 ts_ms: r.get(2)?,
-                payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::String(payload)),
+                payload: serde_json::from_str(&payload)
+                    .unwrap_or(serde_json::Value::String(payload)),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -809,7 +838,12 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
         [],
         |r| r.get(0),
     )?;
-    Ok(Stats { agents, events, alerts, enrollment_keys: keys })
+    Ok(Stats {
+        agents,
+        events,
+        alerts,
+        enrollment_keys: keys,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -853,12 +887,11 @@ pub fn list_alerts_filtered(
     f: &AlertFilter,
     limit: i64,
 ) -> Result<Vec<AlertRow>> {
-    let q_pattern = f
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{s}%"));
+    let q_pattern =
+        f.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
     let mut stmt = conn.prepare(
         "SELECT id, agent_id, rule_id, level, grp, description, mitre, payload,
                 count, first_seen_ms, last_seen_ms, acked_ms, acked_by, suppressed_ms, suppress_reason
@@ -1118,7 +1151,11 @@ pub fn create_session(
 
 /// Look up a session; `Ok(Some((username, created_ms)))` when valid.
 /// Expired rows are pruned as a side effect (cheap: indexed).
-pub fn session_lookup(conn: &Connection, token_hash: &str, now: u64) -> Result<Option<(String, i64)>> {
+pub fn session_lookup(
+    conn: &Connection,
+    token_hash: &str,
+    now: u64,
+) -> Result<Option<(String, i64)>> {
     conn.execute(
         "DELETE FROM sessions WHERE expires_ms <= ?1",
         rusqlite::params![now as i64],
@@ -1136,8 +1173,137 @@ pub fn session_lookup(conn: &Connection, token_hash: &str, now: u64) -> Result<O
 
 /// Delete one session (logout).
 pub fn revoke_session(conn: &Connection, token_hash: &str) -> Result<()> {
-    conn.execute("DELETE FROM sessions WHERE token_hash = ?1", rusqlite::params![token_hash])?;
+    conn.execute(
+        "DELETE FROM sessions WHERE token_hash = ?1",
+        rusqlite::params![token_hash],
+    )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M8: users. Bootstrap lives in the [auth] config (admin/viewer hashes);
+// the first server start seeds them into this table, after which the DB is
+// canonical — user creation, password changes and deletes all go through
+// here. Login falls back to the config hashes for usernames the DB doesn't
+// know (e.g. after a DB wipe), so a wiped DB never locks anyone out.
+// ---------------------------------------------------------------------------
+
+/// One row of the `users` table.
+#[derive(Debug, Clone)]
+pub struct UserRow {
+    pub username: String,
+    pub role: String,
+    pub created_ms: i64,
+}
+
+/// Seed the users table from the [auth] config — only when the table is
+/// empty (first start). Returns the number of users inserted.
+pub fn seed_users_from_config(
+    conn: &Connection,
+    admin_hash: Option<&str>,
+    viewer_hash: Option<&str>,
+    now: u64,
+) -> Result<usize> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+    if count > 0 {
+        return Ok(0);
+    }
+    let mut n = 0usize;
+    if let Some(h) = admin_hash {
+        conn.execute(
+            "INSERT INTO users (username, password_hash, role, created_ms)
+             VALUES ('admin', ?1, 'admin', ?2)",
+            rusqlite::params![h, now as i64],
+        )?;
+        n += 1;
+    }
+    if let Some(h) = viewer_hash {
+        conn.execute(
+            "INSERT INTO users (username, password_hash, role, created_ms)
+             VALUES ('viewer', ?1, 'viewer', ?2)",
+            rusqlite::params![h, now as i64],
+        )?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// `(password_hash, role)` for one user.
+pub fn user_lookup(conn: &Connection, username: &str) -> Result<Option<(String, String)>> {
+    let row = conn
+        .query_row(
+            "SELECT password_hash, role FROM users WHERE username = ?1",
+            rusqlite::params![username],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .ok();
+    Ok(row)
+}
+
+/// Role for one user; `None` when unknown (callers fall back to the config).
+pub fn user_role(conn: &Connection, username: &str) -> Result<Option<String>> {
+    Ok(user_lookup(conn, username)?.map(|(_, role)| role))
+}
+
+/// All users, ordered by username.
+pub fn list_users(conn: &Connection) -> Result<Vec<UserRow>> {
+    let mut stmt =
+        conn.prepare("SELECT username, role, created_ms FROM users ORDER BY username")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(UserRow {
+                username: r.get(0)?,
+                role: r.get(1)?,
+                created_ms: r.get(2)?,
+            })
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(rows)
+}
+
+/// Insert a user (duplicate username is a SQL error — callers check first
+/// for a clean 409).
+pub fn insert_user(
+    conn: &Connection,
+    username: &str,
+    password_hash: &str,
+    role: &str,
+    now: u64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO users (username, password_hash, role, created_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![username, password_hash, role, now as i64],
+    )?;
+    Ok(())
+}
+
+/// Set one user's password hash; `Ok(true)` when the user exists.
+pub fn set_user_password(conn: &Connection, username: &str, password_hash: &str) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE users SET password_hash = ?2 WHERE username = ?1",
+        rusqlite::params![username, password_hash],
+    )?;
+    Ok(n == 1)
+}
+
+/// Delete one user; `Ok(true)` when the row existed.
+pub fn delete_user(conn: &Connection, username: &str) -> Result<bool> {
+    let n = conn.execute(
+        "DELETE FROM users WHERE username = ?1",
+        rusqlite::params![username],
+    )?;
+    Ok(n == 1)
+}
+
+/// How many users hold the admin role (last-admin guard).
+pub fn admin_count(conn: &Connection) -> Result<i64> {
+    Ok(
+        conn.query_row("SELECT COUNT(*) FROM users WHERE role = 'admin'", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 /// Read one `anomaly_state` row's JSON payload (M4).
@@ -1161,9 +1327,8 @@ pub fn get_anomaly_row(
 
 /// Load all persisted anomaly state (M4 warm restart).
 pub fn load_anomaly_rows(conn: &Connection) -> Result<Vec<AnomalyRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT agent_id, stream, key, data, updated_ms FROM anomaly_state",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT agent_id, stream, key, data, updated_ms FROM anomaly_state")?;
     let rows = stmt
         .query_map([], |r| {
             Ok(AnomalyRow {
@@ -1261,7 +1426,11 @@ pub struct ActiveResponseLogRow {
 
 /// Active-response audit trail (§4.8), newest first. Optionally filtered
 /// to one agent.
-pub fn ar_log(conn: &Connection, agent_id: Option<&str>, limit: i64) -> Result<Vec<ActiveResponseLogRow>> {
+pub fn ar_log(
+    conn: &Connection,
+    agent_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<ActiveResponseLogRow>> {
     let mut stmt = conn.prepare(
         "SELECT request_id, agent_id, script, args, alert_id, status, argv,
                 exit_code, output, reason, ts_ms, completed_ms
@@ -1304,7 +1473,9 @@ pub fn backup(src_db: &Path, dest: &Path) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let dest_str = dest.to_str().context("backup destination is not valid UTF-8")?;
+    let dest_str = dest
+        .to_str()
+        .context("backup destination is not valid UTF-8")?;
     let conn = open(src_db)?;
     conn.execute("VACUUM INTO ?1", params![dest_str])
         .with_context(|| format!("VACUUM INTO {}", dest.display()))?;
@@ -1314,6 +1485,59 @@ pub fn backup(src_db: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn users_seed_lookup_crud() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-dbtest-users-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("test.db")).unwrap();
+
+        // seed from config: both users land with their roles
+        assert_eq!(
+            seed_users_from_config(&conn, Some("$argon2id$a"), Some("$argon2id$v"), 1000).unwrap(),
+            2
+        );
+        assert_eq!(
+            seed_users_from_config(&conn, Some("$argon2id$a"), Some("$argon2id$v"), 1000).unwrap(),
+            0,
+            "second seed is a no-op"
+        );
+        let (hash, role) = user_lookup(&conn, "admin").unwrap().unwrap();
+        assert_eq!((hash.as_str(), role.as_str()), ("$argon2id$a", "admin"));
+        assert_eq!(user_role(&conn, "viewer").unwrap().unwrap(), "viewer");
+        assert!(user_role(&conn, "nobody").unwrap().is_none());
+
+        // list + insert + password + delete
+        let names: Vec<String> = list_users(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.username)
+            .collect();
+        assert_eq!(names, vec!["admin".to_string(), "viewer".to_string()]);
+        insert_user(&conn, "heinrich", "$argon2id$h", "viewer", 2000).unwrap();
+        assert_eq!(list_users(&conn).unwrap().len(), 3);
+        assert!(set_user_password(&conn, "heinrich", "$argon2id$h2").unwrap());
+        assert_eq!(
+            user_lookup(&conn, "heinrich").unwrap().unwrap().0,
+            "$argon2id$h2"
+        );
+        assert!(!set_user_password(&conn, "ghost", "$argon2id$x").unwrap());
+        assert_eq!(admin_count(&conn).unwrap(), 1);
+        assert!(delete_user(&conn, "heinrich").unwrap());
+        assert!(!delete_user(&conn, "heinrich").unwrap());
+
+        // seed with only an admin hash (viewer-less config)
+        let dir2 = dir.join("two");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let conn2 = open(&dir2.join("test.db")).unwrap();
+        assert_eq!(
+            seed_users_from_config(&conn2, Some("$argon2id$a"), None, 1000).unwrap(),
+            1
+        );
+        assert!(user_lookup(&conn2, "viewer").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn backup_vacuum_into_snapshot() {
@@ -1366,8 +1590,16 @@ mod tests {
         .unwrap();
         {
             let rows = vec![
-                StoredRow { kind: "log".into(), ts_ms: 100, payload: r#"{"line":"x"}"#.into() },
-                StoredRow { kind: "inventory".into(), ts_ms: 101, payload: "{}".into() },
+                StoredRow {
+                    kind: "log".into(),
+                    ts_ms: 100,
+                    payload: r#"{"line":"x"}"#.into(),
+                },
+                StoredRow {
+                    kind: "inventory".into(),
+                    ts_ms: 101,
+                    payload: "{}".into(),
+                },
             ];
             // exercise the same INSERT path the writer uses
             for r in &rows {
@@ -1420,12 +1652,16 @@ mod tests {
             ).unwrap();
             conn.execute(
                 "INSERT INTO active_response_log(request_id, agent_id, script, args, status, ts_ms)
-                 VALUES ('r1','a1','/bin/true','','pending',1000)", [],
-            ).unwrap();
+                 VALUES ('r1','a1','/bin/true','','pending',1000)",
+                [],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO active_response_log(request_id, agent_id, script, args, status, ts_ms)
-                 VALUES ('r2','a1','/bin/true','','pending',5000)", [],
-            ).unwrap();
+                 VALUES ('r2','a1','/bin/true','','pending',5000)",
+                [],
+            )
+            .unwrap();
             // State tables must never be swept.
             conn.execute(
                 "INSERT INTO agents(agent_id, hostname, enrolled_ms, last_seen_ms) VALUES ('a1','host',1000,5000)", [],
@@ -1447,12 +1683,16 @@ mod tests {
             // FTS shadow table stays in sync via the delete trigger.
             let fts_old: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'old'", [], |r| r.get(0),
+                    "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'old'",
+                    [],
+                    |r| r.get(0),
                 )
                 .unwrap();
             let fts_new: i64 = conn
                 .query_row(
-                    "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'new'", [], |r| r.get(0),
+                    "SELECT count(*) FROM events_fts WHERE events_fts MATCH 'new'",
+                    [],
+                    |r| r.get(0),
                 )
                 .unwrap();
             assert_eq!(fts_old, 0);
@@ -1478,14 +1718,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut conn = open(&dir.join("test.db")).unwrap();
         conn.execute(
-            "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz','x',1000)", [],
-        ).unwrap();
+            "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz','x',1000)",
+            [],
+        )
+        .unwrap();
         // Raw BEGIN (not conn.transaction()) so the checkpoint can run while
         // the write tx is open without a second borrow of `conn`.
         conn.execute_batch("BEGIN;").unwrap();
         conn.execute(
-            "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz','y',1001)", [],
-        ).unwrap();
+            "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz','y',1001)",
+            [],
+        )
+        .unwrap();
         let inside = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         conn.execute_batch("ROLLBACK;").unwrap();
         assert!(
@@ -1493,13 +1737,15 @@ mod tests {
             "TRUNCATE checkpoint inside an open write tx must fail (SQLITE_LOCKED): {inside:?}"
         );
         // ...and succeeds once the transaction is gone.
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn retention_sweep_reclaims_file_space() {
-        let dir = std::env::temp_dir().join(format!("sentinel-retention-space-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-retention-space-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db_path = dir.join("test.db");

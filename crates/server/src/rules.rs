@@ -90,7 +90,10 @@ impl RuleSet {
                         fields.insert(name.to_string(), m.as_str().to_string());
                     }
                 }
-                return Some(DecodedLine { decoder: d.name.clone(), fields });
+                return Some(DecodedLine {
+                    decoder: d.name.clone(),
+                    fields,
+                });
             }
         }
         None
@@ -273,9 +276,14 @@ pub fn load(rules_dir: &Path) -> Result<(RuleSet, ValidationReport)> {
                         if decoders.iter().any(|d| d.name == rd.name) {
                             warnings.push(format!("{fname}: duplicate decoder name '{}'", rd.name));
                         }
-                        decoders.push(DecoderDef { name: rd.name, regex: re });
+                        decoders.push(DecoderDef {
+                            name: rd.name,
+                            regex: re,
+                        });
                     }
-                    Err(e) => errors.push(format!("{fname}: decoder '{}': bad regex: {e}", rd.name)),
+                    Err(e) => {
+                        errors.push(format!("{fname}: decoder '{}': bad regex: {e}", rd.name))
+                    }
                 }
             }
         }
@@ -291,7 +299,10 @@ pub fn load(rules_dir: &Path) -> Result<(RuleSet, ValidationReport)> {
                 errors.push(format!("rule {}: no conditions", rr.id));
             }
             if rr.level > 16 {
-                errors.push(format!("rule {}: level {} out of range 0-16", rr.id, rr.level));
+                errors.push(format!(
+                    "rule {}: level {} out of range 0-16",
+                    rr.id, rr.level
+                ));
             }
             if rr.group.trim().is_empty() {
                 errors.push(format!("rule {}: empty group", rr.id));
@@ -332,9 +343,19 @@ pub fn load(rules_dir: &Path) -> Result<(RuleSet, ValidationReport)> {
                         Err(e) => errors.push(format!("rule {}: bad condition regex: {e}", rr.id)),
                     }
                 } else if kind == MatchKind::Exists {
-                    conds.push(Condition { field: rc.field.clone(), kind, value: String::new(), regex: None });
+                    conds.push(Condition {
+                        field: rc.field.clone(),
+                        kind,
+                        value: String::new(),
+                        regex: None,
+                    });
                 } else {
-                    conds.push(Condition { field: rc.field.clone(), kind, value: rc.value.clone(), regex: None });
+                    conds.push(Condition {
+                        field: rc.field.clone(),
+                        kind,
+                        value: rc.value.clone(),
+                        regex: None,
+                    });
                 }
             }
             rules.push(RuleDef {
@@ -440,7 +461,10 @@ value = "(?i)failed password"
     fn dedup_key_stable_ignoring_pid() {
         let rs = sample_set();
         let a = rs.evaluate("agent-1", "sshd[1]: Failed password for root from 1.2.3.4");
-        let b = rs.evaluate("agent-1", "sshd[999]: Failed password for root from 1.2.3.4");
+        let b = rs.evaluate(
+            "agent-1",
+            "sshd[999]: Failed password for root from 1.2.3.4",
+        );
         assert_eq!(a[0].dedup_key, b[0].dedup_key);
     }
 
@@ -481,7 +505,9 @@ value = "suid_added"
         let other = rs.evaluate("agent-1", "rootcheck suid_removed: /usr/bin/old");
         assert!(other.is_empty());
         // unrelated lines decode to the fallback decoder, no alerts
-        assert!(rs.evaluate("agent-1", "sshd[1]: Accepted publickey").is_empty());
+        assert!(rs
+            .evaluate("agent-1", "sshd[1]: Accepted publickey")
+            .is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -492,10 +518,16 @@ value = "suid_added"
         assert!(report.ok(), "{:?}", report.errors);
         let ids: Vec<u32> = rs.rules.iter().map(|r| r.id).collect();
         for id in [7001u32, 7002, 7003, 7004, 7005, 7006] {
-            assert!(ids.contains(&id), "rule {id} missing from shipped rules.toml");
+            assert!(
+                ids.contains(&id),
+                "rule {id} missing from shipped rules.toml"
+            );
         }
         // the shipped rootcheck rules must actually fire on agent-shaped lines
-        let hits = rs.evaluate("agent-1", "rootcheck hidden_proc: LISTEN socket on port 31337 (inode 123) has no owning process");
+        let hits = rs.evaluate(
+            "agent-1",
+            "rootcheck hidden_proc: LISTEN socket on port 31337 (inode 123) has no owning process",
+        );
         assert!(hits.iter().any(|h| h.rule_id == 7001), "{hits:?}");
     }
     #[test]

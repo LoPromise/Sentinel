@@ -21,8 +21,8 @@
 //!   GET  /api/v1/stats — counters
 //!   GET  /api/v1/health — liveness
 //!   GET  / — embedded web UI (rust-embed static SPA)
-use utoipa::OpenApi as _;
 use std::sync::{Arc, Mutex};
+use utoipa::OpenApi as _;
 
 use axum::extract::ws::Message;
 use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
@@ -103,6 +103,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/logout", post(auth_logout))
         .route("/api/v1/auth/me", get(auth_me))
+        // M8: user management (admin-only; own password change for all roles)
+        .route("/api/v1/users", get(users_list).post(users_create))
+        .route("/api/v1/users/{username}", delete(users_delete))
+        .route(
+            "/api/v1/users/{username}/password",
+            post(users_set_password),
+        )
+        .route("/api/v1/auth/password", post(auth_password))
         // M5-2: embedded web UI assets (public paths, see auth::is_public_path)
         .route("/app.js", get(asset_js))
         .route("/style.css", get(asset_css))
@@ -134,11 +142,17 @@ async fn require_auth(
     let token = crate::auth::cookie_value(req.headers(), crate::auth::SESSION_COOKIE);
     let session = token.and_then(|t| {
         let conn = st.db.lock().ok()?;
-        db::session_lookup(&conn, &crate::auth::token_hash(&t), db::now_ms())
+        let s = db::session_lookup(&conn, &crate::auth::token_hash(&t), db::now_ms()).ok()??;
+        // Role: the users table when known, the [auth] config otherwise
+        // (config-only users keep working after a DB wipe).
+        let role = db::user_role(&conn, &s.0)
             .ok()
             .flatten()
+            .map(|r| crate::auth::role_str(&r))
+            .unwrap_or_else(|| crate::auth::role_for(&s.0, &st.auth));
+        Some((s.0, role))
     });
-    let (username, _created) = match session {
+    let (username, role) = match session {
         Some(s) => s,
         None => {
             return (
@@ -148,11 +162,13 @@ async fn require_auth(
                 .into_response()
         }
     };
-    let role = crate::auth::role_for(&username, &st.auth);
-    // Viewer is read-only: GET/HEAD only.
+    // Viewer is read-only: GET/HEAD only — except the two user-scoped POSTs
+    // every role needs (logout, own password change).
     if role == "viewer" {
         let m = req.method();
-        if m != axum::http::Method::GET && m != axum::http::Method::HEAD {
+        let p = req.uri().path();
+        let user_scoped = p == "/api/v1/auth/logout" || p == "/api/v1/auth/password";
+        if m != axum::http::Method::GET && m != axum::http::Method::HEAD && !user_scoped {
             return (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({ "error": "read-only role" })),
@@ -185,46 +201,55 @@ async fn auth_login(
     State(st): State<ApiState>,
     Json(req): Json<LoginReq>,
 ) -> axum::response::Response {
-    let phc = match req.username.trim() {
-        "admin" => st.auth.admin_password_hash.as_deref(),
-        "viewer" => st.auth.viewer_password_hash.as_deref(),
-        _ => None,
+    let username = req.username.trim();
+    let mut conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("db lock poisoned: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "internal error" })),
+            )
+                .into_response();
+        }
     };
-    let ok = match phc {
-        Some(h) => crate::auth::verify_password(&req.password, h),
-        None => false,
-    };
+    // The users table is canonical; the [auth] config hashes are the
+    // bootstrap fallback (a wiped DB never locks anyone out).
+    let phc: Option<String> = db::user_lookup(&conn, username)
+        .ok()
+        .flatten()
+        .map(|(h, _)| h)
+        .or_else(|| match username {
+            "admin" => st.auth.admin_password_hash.clone(),
+            "viewer" => st.auth.viewer_password_hash.clone(),
+            _ => None,
+        });
+    let ok = phc
+        .as_deref()
+        .map(|h| crate::auth::verify_password(&req.password, h))
+        .unwrap_or(false);
     if !ok {
-        warn!("failed login attempt for user '{}'", req.username.trim());
+        warn!("failed login attempt for user '{}'", username);
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid credentials" })),
         )
             .into_response();
     }
+    let role = db::user_role(&conn, username)
+        .ok()
+        .flatten()
+        .map(|r| crate::auth::role_str(&r))
+        .unwrap_or_else(|| crate::auth::role_for(username, &st.auth));
     let token = crate::auth::new_token();
     let ttl = st.auth.session_hours.saturating_mul(3600);
-    let res = {
-        let mut conn = match st.db.lock() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("db lock poisoned: {e}");
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": "internal error" })),
-                )
-                    .into_response();
-            }
-        };
-        db::create_session(
-            &mut conn,
-            &crate::auth::token_hash(&token),
-            req.username.trim(),
-            db::now_ms(),
-            ttl,
-        )
-    };
-    if let Err(e) = res {
+    if let Err(e) = db::create_session(
+        &mut conn,
+        &crate::auth::token_hash(&token),
+        username,
+        db::now_ms(),
+        ttl,
+    ) {
         warn!("session create failed: {e:#}");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -232,7 +257,7 @@ async fn auth_login(
         )
             .into_response();
     }
-    info!("login ok: {}", req.username.trim());
+    info!("login ok: {}", username);
     (
         StatusCode::OK,
         [(
@@ -240,8 +265,8 @@ async fn auth_login(
             crate::auth::session_cookie(&token, ttl as i64),
         )],
         Json(serde_json::json!({
-        "username": req.username.trim(),
-        "role": crate::auth::role_for(req.username.trim(), &st.auth),
+            "username": username,
+            "role": role,
         })),
     )
         .into_response()
@@ -297,15 +322,394 @@ async fn auth_me(
                 db::session_lookup(&conn, &crate::auth::token_hash(&t), db::now_ms())
             {
                 body = serde_json::json!({
-                "authenticated": true,
-                "auth_enabled": st.auth.enabled(),
-                "username": username,
-                "role": crate::auth::role_for(&username, &st.auth),
+                    "authenticated": true,
+                    "auth_enabled": st.auth.enabled(),
+                    "username": username,
+                    "role": db::user_role(&conn, &username)
+                        .ok()
+                        .flatten()
+                        .map(|r| crate::auth::role_str(&r))
+                        .unwrap_or_else(|| crate::auth::role_for(&username, &st.auth)),
                 });
             }
         }
     }
     Json(body).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// M8: user management. The users table is canonical (seeded from [auth] on
+// first start); everything here is admin-only except the own-password
+// change, which every authenticated role may use.
+// ---------------------------------------------------------------------------
+
+/// Admin gate for the user-management endpoints. The auth middleware inserts
+/// a Session on every gated request; a missing Session means auth is
+/// disabled entirely (open API), which counts as admin. Returns the calling
+/// user's name when a session is present, so handlers can do self-checks.
+fn admin_gate(
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+) -> Result<Option<String>, axum::response::Response> {
+    match sess {
+        None => Ok(None),
+        Some(s) if s.0.role == "admin" => Ok(Some(s.0.username)),
+        Some(_) => Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "admin role required" })),
+        )
+            .into_response()),
+    }
+}
+
+fn db_err() -> axum::response::Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "db" })),
+    )
+        .into_response()
+}
+
+/// Username shape: 2..=32 chars of [A-Za-z0-9._-].
+fn valid_username(u: &str) -> bool {
+    (2..=32).contains(&u.len())
+        && u.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn min_password_ok(p: &str) -> bool {
+    p.chars().count() >= 8
+}
+
+fn password_too_short() -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": "password must be at least 8 characters" })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+struct UserCreateReq {
+    username: String,
+    password: String,
+    /// "admin" or "viewer" (default "viewer").
+    #[serde(default)]
+    role: String,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+struct UserPasswordReq {
+    password: String,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+struct OwnPasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+#[utoipa::path(
+ get,
+ path = "/api/v1/users",
+ tag = "users",
+ responses((status = 200, description = "all users")),
+)]
+async fn users_list(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    match db::list_users(&conn) {
+        Ok(rows) => Json(serde_json::json!({
+            "users": rows.iter().map(|u| serde_json::json!({
+                "username": u.username,
+                "role": u.role,
+                "created_ms": u.created_ms,
+            })).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => {
+            warn!("list_users: {e}");
+            db_err()
+        }
+    }
+}
+
+#[utoipa::path(
+ post,
+ path = "/api/v1/users",
+ tag = "users",
+ request_body(content = UserCreateReq, description = "new user"),
+ responses((status = 201, description = "created"), (status = 409, description = "username taken")),
+)]
+async fn users_create(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Json(body): Json<UserCreateReq>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    let username = body.username.trim().to_string();
+    if !valid_username(&username) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "username must be 2..=32 chars of [A-Za-z0-9._-]" })),
+        )
+            .into_response();
+    }
+    let role = match body.role.trim() {
+        "" | "viewer" => "viewer",
+        "admin" => "admin",
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "role must be admin or viewer" })),
+            )
+                .into_response()
+        }
+    };
+    if !min_password_ok(&body.password) {
+        return password_too_short();
+    }
+    let hash = match crate::auth::hash_password(&body.password) {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("hash_password: {e}");
+            return db_err();
+        }
+    };
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    if db::user_lookup(&conn, &username).ok().flatten().is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "user already exists" })),
+        )
+            .into_response();
+    }
+    match db::insert_user(&conn, &username, &hash, role, db::now_ms()) {
+        Ok(()) => {
+            info!("user created: {} ({})", username, role);
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "username": username, "role": role })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            warn!("insert_user: {e}");
+            db_err()
+        }
+    }
+}
+
+#[utoipa::path(
+ delete,
+ path = "/api/v1/users/{username}",
+ tag = "users",
+ params(("username" = String, Path, description = "user to delete")),
+ responses((status = 200, description = "deleted"), (status = 409, description = "self or last admin")),
+)]
+async fn users_delete(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Path(username): Path<String>,
+) -> axum::response::Response {
+    let me = match admin_gate(sess) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    if me.as_deref() == Some(username.as_str()) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "cannot delete your own account" })),
+        )
+            .into_response();
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let target = match db::user_lookup(&conn, &username) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no such user" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            warn!("user_lookup: {e}");
+            return db_err();
+        }
+    };
+    if target.1 == "admin" && db::admin_count(&conn).unwrap_or(1) <= 1 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "last admin — promote another user first" })),
+        )
+            .into_response();
+    }
+    match db::delete_user(&conn, &username) {
+        Ok(true) => {
+            info!("user deleted: {}", username);
+            Json(serde_json::json!({ "username": username, "deleted": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no such user" })),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("delete_user: {e}");
+            db_err()
+        }
+    }
+}
+
+#[utoipa::path(
+ post,
+ path = "/api/v1/users/{username}/password",
+ tag = "users",
+ params(("username" = String, Path, description = "user")),
+ request_body(content = UserPasswordReq, description = "new password"),
+ responses((status = 200, description = "password set")),
+)]
+async fn users_set_password(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Path(username): Path<String>,
+    Json(body): Json<UserPasswordReq>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    if !min_password_ok(&body.password) {
+        return password_too_short();
+    }
+    let hash = match crate::auth::hash_password(&body.password) {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("hash_password: {e}");
+            return db_err();
+        }
+    };
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    match db::set_user_password(&conn, &username, &hash) {
+        Ok(true) => {
+            info!("password set for {}", username);
+            Json(serde_json::json!({ "username": username, "password_set": true })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no such user" })),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("set_user_password: {e}");
+            db_err()
+        }
+    }
+}
+
+/// POST /api/v1/auth/password — change your own password. Every
+/// authenticated role may use this (the middleware exempts it from the
+/// viewer read-only gate).
+#[utoipa::path(
+ post,
+ path = "/api/v1/auth/password",
+ tag = "auth",
+ request_body(content = OwnPasswordReq, description = "current + new password"),
+ responses((status = 200, description = "password changed")),
+)]
+async fn auth_password(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Json(body): Json<OwnPasswordReq>,
+) -> axum::response::Response {
+    let username = match sess {
+        Some(s) => s.0.username,
+        // No session ⇒ auth is disabled (open API): nothing to change.
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "no active session" })),
+            )
+                .into_response()
+        }
+    };
+    if !min_password_ok(&body.new_password) {
+        return password_too_short();
+    }
+    let new_hash = match crate::auth::hash_password(&body.new_password) {
+        Ok(h) => h,
+        Err(e) => {
+            warn!("hash_password: {e}");
+            return db_err();
+        }
+    };
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    // Current hash: the users table, else the [auth] config fallback (a
+    // config-only user whose DB row is gone, e.g. after a DB wipe).
+    let existing = db::user_lookup(&conn, &username).ok().flatten();
+    let current = existing
+        .as_ref()
+        .map(|(h, _)| h.clone())
+        .or_else(|| match username.as_str() {
+            "admin" => st.auth.admin_password_hash.clone(),
+            "viewer" => st.auth.viewer_password_hash.clone(),
+            _ => None,
+        });
+    let ok = current
+        .as_deref()
+        .map(|h| crate::auth::verify_password(&body.current_password, h))
+        .unwrap_or(false);
+    if !ok {
+        warn!("password change: wrong current password for '{}'", username);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "wrong current password" })),
+        )
+            .into_response();
+    }
+    let res = match existing {
+        Some(_) => db::set_user_password(&conn, &username, &new_hash).map(|_| ()), // Result<bool> -> Result<()> for the match
+        // Config-only user: promote into the table with the new hash.
+        None => db::insert_user(
+            &conn,
+            &username,
+            &new_hash,
+            crate::auth::role_for(&username, &st.auth),
+            db::now_ms(),
+        ),
+    };
+    match res {
+        Ok(()) => {
+            info!("password changed by {}", username);
+            Json(serde_json::json!({ "username": username, "password_changed": true }))
+                .into_response()
+        }
+        Err(e) => {
+            warn!("password change write: {e}");
+            db_err()
+        }
+    }
 }
 
 #[utoipa::path(
@@ -1837,7 +2241,8 @@ async fn docs_html() -> axum::response::Response {
  active_response, active_response_log,
  get_rules,
  enroll, enrollment_keys_list, enrollment_key_create, enrollment_key_revoke,
- auth_login, auth_logout, auth_me,
+ auth_login, auth_logout, auth_me, auth_password,
+ users_list, users_create, users_delete, users_set_password,
  openapi_json, docs_html
  ),
  components(schemas(
@@ -1846,7 +2251,10 @@ async fn docs_html() -> axum::response::Response {
  LoginReq,
  SuppressReq,
  ActiveResponseRequest,
- NewKeyReq
+ NewKeyReq,
+ UserCreateReq,
+ UserPasswordReq,
+ OwnPasswordReq
  ))
 )]
 pub struct ApiDoc;
@@ -1871,12 +2279,16 @@ mod openapi_tests {
             "/api/v1/malware/scans",
             "/api/v1/enrollment_keys/{key}",
             "/api/v1/auth/login",
+            "/api/v1/auth/password",
+            "/api/v1/users",
+            "/api/v1/users/{username}",
+            "/api/v1/users/{username}/password",
             "/api/v1/stats",
             "/api/v1/openapi.json",
             "/api/v1/docs",
         ] {
             assert!(paths.contains_key(p), "missing path {p}");
         }
-        assert!(paths.len() >= 28, "only {} paths documented", paths.len());
+        assert!(paths.len() >= 33, "only {} paths documented", paths.len());
     }
 }

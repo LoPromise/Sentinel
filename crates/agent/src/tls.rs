@@ -5,7 +5,10 @@ use anyhow::{Context, Result};
 
 /// Client TLS config trusting only `ca_pem`. If `client` is Some((cert,key))
 /// PEM strings, client auth material is attached (mTLS).
-pub fn client_tls_config(ca_pem: &str, client: Option<(&str, &str)>) -> Result<rustls::ClientConfig> {
+pub fn client_tls_config(
+    ca_pem: &str,
+    client: Option<(&str, &str)>,
+) -> Result<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_pemfile::certs(&mut ca_pem.as_bytes()) {
         roots.add(c?)?;
@@ -14,8 +17,8 @@ pub fn client_tls_config(ca_pem: &str, client: Option<(&str, &str)>) -> Result<r
     match client {
         Some((cert_pem, key_pem)) => {
             let mut cur = Cursor::new(cert_pem.as_bytes());
-            let certs: Vec<_> = rustls_pemfile::certs(&mut cur)
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let certs: Vec<_> =
+                rustls_pemfile::certs(&mut cur).collect::<std::result::Result<Vec<_>, _>>()?;
             if certs.is_empty() {
                 anyhow::bail!("no client certificate found in PEM");
             }

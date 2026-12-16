@@ -22,7 +22,10 @@ pub fn inventory_snapshot(cfg: &crate::config::AgentConfig) -> Value {
     if let Ok(s) = std::fs::read_to_string("/etc/os-release") {
         for line in s.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                m.insert(k.to_lowercase(), Value::String(v.trim_matches('"').to_string()));
+                m.insert(
+                    k.to_lowercase(),
+                    Value::String(v.trim_matches('"').to_string()),
+                );
             }
         }
     }
@@ -176,7 +179,8 @@ pub fn ports_snapshot() -> Value {
                 };
                 let t = target.to_string_lossy().to_string();
                 if let Some(rest) = t.strip_prefix("socket:[") {
-                    if let Some(inode) = rest.strip_suffix(']').and_then(|s| s.parse::<u64>().ok()) {
+                    if let Some(inode) = rest.strip_suffix(']').and_then(|s| s.parse::<u64>().ok())
+                    {
                         inode_to_pid.insert(inode, (pid, comm.clone()));
                     }
                 }
@@ -231,7 +235,13 @@ fn decode_ipv4_le(hex: &str) -> String {
     let Ok(v) = u32::from_str_radix(hex, 16) else {
         return "?".into();
     };
-    format!("{}.{}.{}.{}", v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff)
+    format!(
+        "{}.{}.{}.{}",
+        v & 0xff,
+        (v >> 8) & 0xff,
+        (v >> 16) & 0xff,
+        (v >> 24) & 0xff
+    )
 }
 
 /// Process list from /proc: pid, comm, ppid, state, uid, cmdline.
@@ -301,7 +311,12 @@ pub fn current_rss_kb() -> Option<u64> {
 
 /// Spawn one polling tailer per path. Tails start at EOF; truncation/rotation
 /// (size shrink or reappear) resets to the beginning of the new file.
-pub fn spawn_log_tailers(agent_id: String, paths: Vec<String>, poll_ms: u64, tx: mpsc::Sender<Event>) {
+pub fn spawn_log_tailers(
+    agent_id: String,
+    paths: Vec<String>,
+    poll_ms: u64,
+    tx: mpsc::Sender<Event>,
+) {
     let poll = std::time::Duration::from_millis(poll_ms.max(100));
     for p in paths {
         let tx = tx.clone();

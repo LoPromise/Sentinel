@@ -136,7 +136,12 @@ pub fn parse_nvd_feed<R: Read>(reader: R) -> Result<NvdParseResult> {
         let mut score = None;
         let mut severity = None;
         let mut vector = String::new();
-        for group in [&cve.metrics.v40, &cve.metrics.v31, &cve.metrics.v30, &cve.metrics.v2] {
+        for group in [
+            &cve.metrics.v40,
+            &cve.metrics.v31,
+            &cve.metrics.v30,
+            &cve.metrics.v2,
+        ] {
             if let Some(m) = group.first() {
                 if let Some(s) = m.cvss_data.base_score {
                     score = Some(s);
@@ -336,7 +341,11 @@ mod tests {
         assert_eq!(res.rejected, 1, "rejected must be skipped + counted");
         assert_eq!(res.rows.len(), 4);
 
-        let r = res.rows.iter().find(|r| r.cve_id == "CVE-2026-9001").unwrap();
+        let r = res
+            .rows
+            .iter()
+            .find(|r| r.cve_id == "CVE-2026-9001")
+            .unwrap();
         // v4.0 wins over v3.1 and v2 even though all three are present
         assert_eq!(r.score, Some(7.5));
         assert_eq!(r.severity, "HIGH");
@@ -345,17 +354,29 @@ mod tests {
         assert_eq!(r.modified_ms, 1793618553456);
         assert_eq!(r.description, "fixture: testpkg privilege escalation");
 
-        let r = res.rows.iter().find(|r| r.cve_id == "CVE-2026-9002").unwrap();
+        let r = res
+            .rows
+            .iter()
+            .find(|r| r.cve_id == "CVE-2026-9002")
+            .unwrap();
         assert_eq!(r.score, Some(9.8));
         assert_eq!(r.severity, "CRITICAL");
 
         // v2-only: no explicit severity label anywhere -> derived from score
-        let r = res.rows.iter().find(|r| r.cve_id == "CVE-2026-9004").unwrap();
+        let r = res
+            .rows
+            .iter()
+            .find(|r| r.cve_id == "CVE-2026-9004")
+            .unwrap();
         assert_eq!(r.score, Some(4.3));
         assert_eq!(r.severity, "MEDIUM");
 
         // no metrics at all: row stored, score None, severity empty
-        let r = res.rows.iter().find(|r| r.cve_id == "CVE-2026-9005").unwrap();
+        let r = res
+            .rows
+            .iter()
+            .find(|r| r.cve_id == "CVE-2026-9005")
+            .unwrap();
         assert_eq!(r.score, None);
         assert_eq!(r.severity, "");
     }

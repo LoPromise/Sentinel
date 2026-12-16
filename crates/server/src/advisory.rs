@@ -50,9 +50,11 @@ pub fn set_feed_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 }
 
 pub fn get_feed_meta(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row("SELECT value FROM feed_meta WHERE key = ?1", params![key], |r| {
-        r.get(0)
-    })
+    conn.query_row(
+        "SELECT value FROM feed_meta WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
     .ok()
 }
 

@@ -22,8 +22,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::time::Duration;
 
-use serde::Deserialize;
 use sentinel_common::ActiveResponseAudit;
+use serde::Deserialize;
 use tracing::{info, warn};
 
 /// Hard timeout for a response program; the child is killed on expiry.
@@ -144,7 +144,12 @@ impl ArGate {
     pub fn check(&mut self, entry: &AllowEntry, now_ms: i64) -> Option<String> {
         if let Some(&last) = self.last_run.get(&entry.name) {
             let elapsed = now_ms.saturating_sub(last);
-            if elapsed < entry.cooldown_secs.saturating_mul(1000).min(i64::MAX as u64) as i64 {
+            if elapsed
+                < entry
+                    .cooldown_secs
+                    .saturating_mul(1000)
+                    .min(i64::MAX as u64) as i64
+            {
                 return Some(format!(
                     "cooldown (last run {}s ago, min {}s)",
                     elapsed / 1000,
@@ -154,7 +159,11 @@ impl ArGate {
         }
         self.prune(now_ms);
         if self.recent.len() as u32 >= self.max_per_hour {
-            return Some(format!("hourly cap ({}/{})", self.recent.len(), self.max_per_hour));
+            return Some(format!(
+                "hourly cap ({}/{})",
+                self.recent.len(),
+                self.max_per_hour
+            ));
         }
         None
     }
@@ -180,7 +189,11 @@ impl ArGate {
 /// exec takes a fixed argv array.
 pub fn validate_args(entry: &AllowEntry, args: &[String]) -> Result<(), String> {
     if args.is_empty() || args.len() > entry.max_args {
-        return Err(format!("expected 1..={} args, got {}", entry.max_args, args.len()));
+        return Err(format!(
+            "expected 1..={} args, got {}",
+            entry.max_args,
+            args.len()
+        ));
     }
     for a in args {
         match entry.arg_validator.as_str() {
@@ -195,8 +208,10 @@ pub fn validate_args(entry: &AllowEntry, args: &[String]) -> Result<(), String> 
             "word" => {
                 let ok = !a.is_empty()
                     && a.len() <= 128
-                    && a.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-' | '@' | '%'));
+                    && a.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '.' | '_' | ':' | '/' | '-' | '@' | '%')
+                    });
                 if !ok {
                     return Err(format!("arg '{a}' is outside the allowed word shape"));
                 }
@@ -230,7 +245,11 @@ pub async fn exec_entry(entry: &AllowEntry, args: &[String]) -> (String, Option<
             ("executed".to_string(), code, cap_output(&text))
         }
         Ok(Err(e)) => ("error".to_string(), None, cap_output(&e.to_string())),
-        Err(_) => ("timeout".to_string(), None, format!("killed after {}s", EXEC_TIMEOUT.as_secs())),
+        Err(_) => (
+            "timeout".to_string(),
+            None,
+            format!("killed after {}s", EXEC_TIMEOUT.as_secs()),
+        ),
     }
 }
 
@@ -361,7 +380,9 @@ mod tests {
     fn builtin_allowlist_is_block_unblock_ip() {
         let a = builtin_allowlist();
         assert_eq!(a.len(), 2);
-        assert!(a.iter().any(|e| e.name == "block-ip" && e.program == "/usr/sbin/iptables"));
+        assert!(a
+            .iter()
+            .any(|e| e.name == "block-ip" && e.program == "/usr/sbin/iptables"));
         assert!(a.iter().any(|e| e.name == "unblock-ip"));
         for e in &a {
             assert_eq!(e.arg_validator, "ipv4");
@@ -453,7 +474,14 @@ mod tests {
             args: vec!["9.9.9.9".into()],
             alert_id: None,
         };
-        let audit = handle(&cmd, false, &mut g, &al, Path::new("/nonexistent-dir/x.log")).await;
+        let audit = handle(
+            &cmd,
+            false,
+            &mut g,
+            &al,
+            Path::new("/nonexistent-dir/x.log"),
+        )
+        .await;
         assert_eq!(audit.status, "rejected");
         assert!(audit.reason.unwrap().contains("disabled"));
     }

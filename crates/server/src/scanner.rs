@@ -174,12 +174,13 @@ impl YaraScanner {
             for (name, src) in &sources {
                 if let Err(e) = compiler.add_source(src.as_str()) {
                     if engine == ScanEngine::YaraX {
-                        return Err(anyhow::Error::new(e)).with_context(|| {
-                            format!("compiling yara rules from {name}")
-                        });
+                        return Err(anyhow::Error::new(e))
+                            .with_context(|| format!("compiling yara rules from {name}"));
                     }
                     // Auto: this one file needs the fallback engine.
-                    tracing::warn!("yara-x cannot compile {name} ({e}); routing to libyara fallback");
+                    tracing::warn!(
+                        "yara-x cannot compile {name} ({e}); routing to libyara fallback"
+                    );
                     #[cfg(feature = "libyara")]
                     fallback_sources.push((name.clone(), src.clone()));
                     #[cfg(not(feature = "libyara"))]
@@ -210,8 +211,8 @@ impl YaraScanner {
         if ioc_path.is_file() {
             let text = std::fs::read_to_string(&ioc_path)
                 .with_context(|| format!("reading {}", ioc_path.display()))?;
-            let iocs: IocFile = toml::from_str(&text)
-                .with_context(|| format!("parsing {}", ioc_path.display()))?;
+            let iocs: IocFile =
+                toml::from_str(&text).with_context(|| format!("parsing {}", ioc_path.display()))?;
             for h in iocs.hashes {
                 let hex = h.sha256.trim().to_ascii_lowercase();
                 if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -228,10 +229,7 @@ impl YaraScanner {
         let string_ac = if patterns.is_empty() {
             None
         } else {
-            Some(
-                AhoCorasick::new(&patterns)
-                    .context("building IOC string automaton")?,
-            )
+            Some(AhoCorasick::new(&patterns).context("building IOC string automaton")?)
         };
 
         Ok(Self {
@@ -490,7 +488,10 @@ label = "c2-domain"
         let hits = sc.scan(payload, &sha);
         let kinds: Vec<_> = hits.iter().map(|h| h.kind).collect();
         assert!(kinds.contains(&"ioc_hash"), "missing hash hit: {hits:?}");
-        assert!(kinds.contains(&"ioc_string"), "missing string hit: {hits:?}");
+        assert!(
+            kinds.contains(&"ioc_string"),
+            "missing string hit: {hits:?}"
+        );
         // Wrong hash + no string => clean.
         assert!(sc.scan(b"innocent", "0".repeat(64).as_str()).is_empty());
     }

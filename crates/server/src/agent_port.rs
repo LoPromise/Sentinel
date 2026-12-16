@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::Connection;
 use sentinel_common::{
-    ActiveResponseAudit, AgentMsg, Event, PROTOCOL_VERSION, ScaPolicy, ScaReport, ServerMsg,
+    ActiveResponseAudit, AgentMsg, Event, ScaPolicy, ScaReport, ServerMsg, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -125,20 +125,38 @@ impl AgentPort {
         let mut writer = wr;
 
         // 3. First message must be a valid Hello.
-        let line = read_line(&mut reader).await?.context("agent closed before Hello")?;
+        let line = read_line(&mut reader)
+            .await?
+            .context("agent closed before Hello")?;
         let msg: AgentMsg = serde_json::from_str(&line).context("malformed Hello JSON")?;
         let (agent_id, _hostname) = match msg {
-            AgentMsg::Hello { agent_id, hostname, version } => {
+            AgentMsg::Hello {
+                agent_id,
+                hostname,
+                version,
+            } => {
                 if version != PROTOCOL_VERSION {
-                    let _ = send_msg(&mut writer, &ServerMsg::Error {
-                        message: format!("protocol mismatch: agent {version}, server {PROTOCOL_VERSION}"),
-                    }).await;
+                    let _ = send_msg(
+                        &mut writer,
+                        &ServerMsg::Error {
+                            message: format!(
+                                "protocol mismatch: agent {version}, server {PROTOCOL_VERSION}"
+                            ),
+                        },
+                    )
+                    .await;
                     bail!("protocol version mismatch (agent {version})");
                 }
                 (agent_id, hostname)
             }
             other => {
-                let _ = send_msg(&mut writer, &ServerMsg::Error { message: "expected hello".into() }).await;
+                let _ = send_msg(
+                    &mut writer,
+                    &ServerMsg::Error {
+                        message: "expected hello".into(),
+                    },
+                )
+                .await;
                 bail!("expected hello, got {other:?}");
             }
         };
@@ -153,10 +171,22 @@ impl AgentPort {
             db::agent_exists(&conn, &agent_id)
         };
         if !known {
-            let _ = send_msg(&mut writer, &ServerMsg::Error { message: "unknown agent".into() }).await;
+            let _ = send_msg(
+                &mut writer,
+                &ServerMsg::Error {
+                    message: "unknown agent".into(),
+                },
+            )
+            .await;
             bail!("unknown agent {agent_id}");
         }
-        send_msg(&mut writer, &ServerMsg::HelloAck { agent_id: agent_id.clone() }).await?;
+        send_msg(
+            &mut writer,
+            &ServerMsg::HelloAck {
+                agent_id: agent_id.clone(),
+            },
+        )
+        .await?;
         info!(agent = %agent_id, %cn, "agent connected");
         self.broadcast_agent(&agent_id, "connected");
 
@@ -236,16 +266,27 @@ impl AgentPort {
                     }
                 }
                 Ok(AgentMsg::Heartbeat { ts_ms, rss_kb, .. }) => {
-                    let _ = self.db_tx.send(DbWrite::Heartbeat {
-                        agent_id: agent_id.clone(),
-                        ts_ms,
-                        rss_kb,
-                    }).await;
+                    let _ = self
+                        .db_tx
+                        .send(DbWrite::Heartbeat {
+                            agent_id: agent_id.clone(),
+                            ts_ms,
+                            rss_kb,
+                        })
+                        .await;
                 }
-                Ok(AgentMsg::ScanRequest { scan_id, path, size }) => {
+                Ok(AgentMsg::ScanRequest {
+                    scan_id,
+                    path,
+                    size,
+                }) => {
                     uploads.insert(
                         scan_id,
-                        Upload { path, declared: size, buf: Vec::new() },
+                        Upload {
+                            path,
+                            declared: size,
+                            buf: Vec::new(),
+                        },
                     );
                     debug!(agent = %agent_id, "scan upload started");
                 }
@@ -313,7 +354,11 @@ impl AgentPort {
             warn!(agent = %agent_id, "malformed sca report dropped");
             return;
         };
-        let sentinel_common::ScaReport { policy_id, ts_ms, results } = report;
+        let sentinel_common::ScaReport {
+            policy_id,
+            ts_ms,
+            results,
+        } = report;
         if results.is_empty() {
             return;
         }
@@ -374,7 +419,9 @@ impl AgentPort {
                 window_ms: 3_600_000,
             };
             self.broadcast_alerts(&[alert.clone()]);
-            if let Err(e) = self.db_tx.try_send(DbWrite::Alerts { alerts: vec![alert] }) {
+            if let Err(e) = self.db_tx.try_send(DbWrite::Alerts {
+                alerts: vec![alert],
+            }) {
                 warn!("alert channel saturated or closed: {e}");
             }
         }
@@ -396,10 +443,7 @@ impl AgentPort {
         // --- M4 anomaly pass: the engine ingests every event kind ---
         let mut findings: Vec<anomaly::Finding> = Vec::new();
         {
-            let mut eng = self
-                .anomaly
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut eng = self.anomaly.lock().unwrap_or_else(|e| e.into_inner());
             findings.extend(eng.tick(now_ms));
             for ev in &events {
                 findings.extend(eng.ingest(&agent_id, ev, now_ms));
@@ -450,7 +494,10 @@ impl AgentPort {
             .collect();
         // Blocks only if the writer channel is genuinely backed up (db slow);
         // that backpressure is intentional rather than silently dropping.
-        if let Err(e) = self.db_tx.try_send(DbWrite::Events { agent_id: agent_id.clone(), rows }) {
+        if let Err(e) = self.db_tx.try_send(DbWrite::Events {
+            agent_id: agent_id.clone(),
+            rows,
+        }) {
             warn!("db channel saturated or closed: {e}");
         }
         if !alerts.is_empty() {
@@ -489,7 +536,11 @@ impl AgentPort {
         scan_id: String,
         up: Upload,
     ) {
-        let Upload { path, declared, buf } = up;
+        let Upload {
+            path,
+            declared,
+            buf,
+        } = up;
         let ts_ms = sentinel_common::now_ms() as i64;
 
         // The agent declared a size; verify what actually arrived.
@@ -522,7 +573,10 @@ impl AgentPort {
         let detail = if hits.is_empty() {
             "no detections".to_string()
         } else {
-            hits.iter().map(|h| h.rule.clone()).collect::<Vec<_>>().join(", ")
+            hits.iter()
+                .map(|h| h.rule.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         debug!(agent = %agent_id, scan_id = %scan_id, verdict, sha256 = %sha256, "scan complete");
 
@@ -560,12 +614,15 @@ impl AgentPort {
                     "verdict": verdict,
                     "detail": detail,
                     "hits": hits,
-                }).to_string(),
+                })
+                .to_string(),
                 ts_ms,
                 window_ms: 3_600_000, // dedupe repeat scans of the same file for 1 h
             };
             self.broadcast_alerts(&[alert.clone()]);
-            if let Err(e) = self.db_tx.try_send(DbWrite::Alerts { alerts: vec![alert] }) {
+            if let Err(e) = self.db_tx.try_send(DbWrite::Alerts {
+                alerts: vec![alert],
+            }) {
                 warn!("alert channel saturated or closed: {e}");
             }
         }
@@ -576,130 +633,131 @@ impl AgentPort {
     /// Snapshots live in `anomaly_state`, not in the engine's document,
     /// because a 20k-package map would bloat the per-agent doc.
     fn pkg_drift(&self, agent_id: &str, ev: &Event, now_ms: u64) -> Vec<anomaly::Finding> {
-    let mut out = Vec::new();
-    let Some(arr) = ev
-        .payload
-        .get("packages")
-        .and_then(|p| p.get("packages"))
-        .and_then(Value::as_array)
-    else {
-        return out; // collect_packages off, or nothing reported
-    };
-    let mut map: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
-    for p in arr {
-        let Some(name) = p.get("name").and_then(Value::as_str) else {
-            continue;
+        let mut out = Vec::new();
+        let Some(arr) = ev
+            .payload
+            .get("packages")
+            .and_then(|p| p.get("packages"))
+            .and_then(Value::as_array)
+        else {
+            return out; // collect_packages off, or nothing reported
         };
-        let version = p
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or("?")
-            .to_string();
-        map.insert(name.to_string(), version);
-    }
-    if map.is_empty() {
-        return out;
-    }
-    // BTreeMap serializes sorted, so the hash is order-stable.
-    let canon = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
-    let hash = blake3::hash(canon.as_bytes()).to_hex().to_string();
-    let stored = {
-        let conn = match self.db.lock() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("db lock poisoned: {e}");
-                return out;
+        let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        for p in arr {
+            let Some(name) = p.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let version = p
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            map.insert(name.to_string(), version);
+        }
+        if map.is_empty() {
+            return out;
+        }
+        // BTreeMap serializes sorted, so the hash is order-stable.
+        let canon = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+        let hash = blake3::hash(canon.as_bytes()).to_hex().to_string();
+        let stored = {
+            let conn = match self.db.lock() {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("db lock poisoned: {e}");
+                    return out;
+                }
+            };
+            db::get_anomaly_row(&conn, agent_id, "inventory", "packages").unwrap_or(None)
+        };
+        let Some(stored) = stored else {
+            // First snapshot: baseline, no findings.
+            self.persist_pkg_snapshot(agent_id, &hash, &map, now_ms);
+            return out;
+        };
+        let v: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+        if v.get("hash").and_then(Value::as_str) == Some(hash.as_str()) {
+            return out; // unchanged
+        }
+        let old: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(v.get("pkgs").cloned().unwrap_or(Value::Null))
+                .unwrap_or_default();
+
+        const BUDGET: usize = 8;
+        let mut truncated = 0usize;
+        for (name, ver) in &map {
+            match old.get(name) {
+                None => {
+                    if out.len() < BUDGET {
+                        out.push(anomaly::Finding::new(
+                            "pkg_added",
+                            now_ms,
+                            format!("package installed: {name} {ver}"),
+                        ));
+                    } else {
+                        truncated += 1;
+                    }
+                }
+                Some(old_ver) if old_ver != ver => {
+                    if out.len() < BUDGET {
+                        out.push(anomaly::Finding::new(
+                            "pkg_changed",
+                            now_ms,
+                            format!("package version changed: {name} {old_ver} -> {ver}"),
+                        ));
+                    } else {
+                        truncated += 1;
+                    }
+                }
+                Some(_) => {}
             }
-        };
-        db::get_anomaly_row(&conn, agent_id, "inventory", "packages").unwrap_or(None)
-    };
-    let Some(stored) = stored else {
-        // First snapshot: baseline, no findings.
+        }
+        for name in old.keys() {
+            if !map.contains_key(name) {
+                if out.len() < BUDGET {
+                    out.push(anomaly::Finding::new(
+                        "pkg_removed",
+                        now_ms,
+                        format!("package removed: {name}"),
+                    ));
+                } else {
+                    truncated += 1;
+                }
+            }
+        }
+        if truncated > 0 {
+            if let Some(last) = out.last_mut() {
+                last.msg
+                    .push_str(&format!(" (+{truncated} more drift entries)"));
+            }
+        }
         self.persist_pkg_snapshot(agent_id, &hash, &map, now_ms);
-        return out;
-    };
-    let v: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
-    if v.get("hash").and_then(Value::as_str) == Some(hash.as_str()) {
-        return out; // unchanged
+        out
     }
-    let old: std::collections::BTreeMap<String, String> = serde_json::from_value(
-        v.get("pkgs").cloned().unwrap_or(Value::Null),
-    )
-    .unwrap_or_default();
 
-    const BUDGET: usize = 8;
-    let mut truncated = 0usize;
-    for (name, ver) in &map {
-        match old.get(name) {
-            None => {
-                if out.len() < BUDGET {
-                    out.push(anomaly::Finding::new(
-                        "pkg_added",
-                        now_ms,
-                        format!("package installed: {name} {ver}"),
-                    ));
-                } else {
-                    truncated += 1;
-                }
-            }
-            Some(old_ver) if old_ver != ver => {
-                if out.len() < BUDGET {
-                    out.push(anomaly::Finding::new(
-                        "pkg_changed",
-                        now_ms,
-                        format!("package version changed: {name} {old_ver} -> {ver}"),
-                    ));
-                } else {
-                    truncated += 1;
-                }
-            }
-            Some(_) => {}
+    fn persist_pkg_snapshot(
+        &self,
+        agent_id: &str,
+        hash: &str,
+        map: &std::collections::BTreeMap<String, String>,
+        now_ms: u64,
+    ) {
+        let data = serde_json::json!({ "hash": hash, "pkgs": map }).to_string();
+        let row = db::AnomalyRow {
+            agent_id: agent_id.to_string(),
+            stream: "inventory".into(),
+            key: "packages".into(),
+            data,
+            updated_ms: now_ms as i64,
+        };
+        if let Err(e) = self
+            .db_tx
+            .try_send(DbWrite::AnomalyPersist { rows: vec![row] })
+        {
+            warn!("anomaly persist channel saturated or closed: {e}");
         }
     }
-    for name in old.keys() {
-        if !map.contains_key(name) {
-            if out.len() < BUDGET {
-                out.push(anomaly::Finding::new(
-                    "pkg_removed",
-                    now_ms,
-                    format!("package removed: {name}"),
-                ));
-            } else {
-                truncated += 1;
-            }
-        }
-    }
-    if truncated > 0 {
-        if let Some(last) = out.last_mut() {
-            last.msg
-                .push_str(&format!(" (+{truncated} more drift entries)"));
-        }
-    }
-    self.persist_pkg_snapshot(agent_id, &hash, &map, now_ms);
-    out
 }
-
-fn persist_pkg_snapshot(
-    &self,
-    agent_id: &str,
-    hash: &str,
-    map: &std::collections::BTreeMap<String, String>,
-    now_ms: u64,
-) {
-    let data = serde_json::json!({ "hash": hash, "pkgs": map }).to_string();
-    let row = db::AnomalyRow {
-        agent_id: agent_id.to_string(),
-        stream: "inventory".into(),
-        key: "packages".into(),
-        data,
-        updated_ms: now_ms as i64,
-    };
-    if let Err(e) = self.db_tx.try_send(DbWrite::AnomalyPersist { rows: vec![row] }) {
-        warn!("anomaly persist channel saturated or closed: {e}");
-    }
-    }
-    }
 
 fn candidate_to_alert(agent_id: &str, c: AlertCandidate, ts_ms: u64) -> AlertIn {
     let payload = serde_json::json!({
