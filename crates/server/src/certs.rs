@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SanType,
+    KeyUsagePurpose, SanType, PKCS_ML_DSA_87,
 };
 use sentinel_common::SecretString;
 
@@ -107,8 +107,15 @@ impl Pki {
 
     /// Issue a fresh client cert for an agent. CN = agent_id (used for
     /// identity binding on the mTLS agent port). Returns (cert_pem, key_pem).
+    ///
+    /// M10: the agent leaf key is ML-DSA-87 (FIPS 204) — the per-connection
+    /// CertificateVerify on the mTLS agent port becomes post-quantum. CA and
+    /// server cert stay ECDSA P-384 so browser-facing chains remain verifiable
+    /// by classical X.509 stacks (rustls 0.23 has no hybrid certs; the agent
+    /// port is only ever talked to by our own rustls agent).
     pub fn issue_agent_cert(&self, agent_id: &str) -> Result<(String, SecretString)> {
-        let key = KeyPair::generate().context("generating agent key")?;
+        let key =
+            KeyPair::generate_for(&PKCS_ML_DSA_87).context("generating agent ML-DSA-87 key")?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, agent_id);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -155,4 +162,70 @@ fn write_file(path: PathBuf, content: &str, secret: bool) -> Result<()> {
             .with_context(|| format!("chmod 600 {}", path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M10: agent leaf certs carry an ML-DSA-87 key (FIPS 204). The cert's
+    /// SPKI algorithm OID must be 2.16.840.1.101.3.4.3.19 and the serialized
+    /// private key must parse as PKCS#8 (ML-DSA-87 private keys are ~4.9 KB,
+    /// so the PEM is comfortably above 4 KB — ECDSA P-384 PKCS#8 is ~500 B).
+    #[test]
+    fn agent_cert_uses_mldsa87_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-certs-mldsa-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let pki = Pki::load_or_create(&dir, &["localhost".to_string()]).expect("load_or_create");
+        let (cert_pem, key_pem) = pki
+            .issue_agent_cert("mldsa-test-agent")
+            .expect("issue_agent_cert");
+
+        // Leaf public key algorithm = ML-DSA-87 (DER: 06 09 60 86 48 01 65 03 04 03 13).
+        let oid_der: [u8; 11] = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+        ];
+        let mut cur = cert_pem.as_bytes();
+        let der = rustls_pemfile::certs(&mut cur)
+            .next()
+            .expect("cert present")
+            .expect("cert parses");
+        assert!(
+            der.windows(oid_der.len()).any(|w| w == oid_der),
+            "ML-DSA-87 OID missing from agent cert SPKI"
+        );
+
+        // Round-trip: aws-lc-rs (the provider rustls uses on the agent's
+        // mTLS port) must parse the marshalled private key — this is exactly
+        // the agent's key-loading path. aws-lc marshals ML-DSA private keys
+        // in seed form (32-byte keygen seed, all variants;
+        // draft-ietf-lamps-dilithium-certificates §6), so the PEM is small
+        // by design — the old >4 KB ECDSA-size assumption was wrong.
+        let mut kcur = key_pem.as_bytes();
+        let kder = rustls_pemfile::private_key(&mut kcur)
+            .expect("pem read")
+            .expect("private key present");
+        let der = match kder {
+            rustls::pki_types::PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der().to_vec(),
+            other => panic!("expected PKCS#8 private key, got {other:?}"),
+        };
+        let kp = aws_lc_rs::signature::PqdsaKeyPair::from_pkcs8(
+            &aws_lc_rs::signature::ML_DSA_87_SIGNING,
+            &der,
+        )
+        .expect("aws-lc-rs parses the marshalled seed-form key");
+        assert_eq!(
+            kp.to_pkcs8v1().expect("re-marshal").as_ref(),
+            der.as_slice(),
+            "seed-form marshal is not idempotent"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
 }

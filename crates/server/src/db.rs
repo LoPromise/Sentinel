@@ -1716,7 +1716,7 @@ mod tests {
         // future SQLite ever relaxes it, the writer-level bypass stays correct.
         let dir = std::env::temp_dir().join(format!("sentinel-ckpt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut conn = open(&dir.join("test.db")).unwrap();
+        let conn = open(&dir.join("test.db")).unwrap();
         conn.execute(
             "INSERT INTO events(agent_id, kind, payload, ts_ms) VALUES ('a1','fuzz','x',1000)",
             [],

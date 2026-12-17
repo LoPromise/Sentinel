@@ -195,6 +195,10 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
+    // M10: quantum-safe TLS — pin the aws-lc-rs provider explicitly (hybrid
+    // X25519MLKEM768 KEX). Belt-and-braces: a future dependency leaking the
+    // ring feature would otherwise make rustls' provider selection ambiguous.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Run {
