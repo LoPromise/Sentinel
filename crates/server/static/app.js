@@ -378,7 +378,10 @@ async function pageAgents(view) {
     api("/api/v1/cves/fleet").catch(() => []),
   ]);
   const hits = {};
-  for (const f of fleet) if (Array.isArray(f.cve_hits)) hits[f.agent_id] = f.cve_hits.length;
+  // /cves/fleet returns {feeds_loaded, suites, agents} since G5; the old
+  // bare-array shape is still accepted.
+  const fleetRows = Array.isArray(fleet) ? fleet : (fleet.agents ?? []);
+  for (const f of fleetRows) if (Array.isArray(f.cve_hits)) hits[f.agent_id] = f.cve_hits.length;
   if (!agents.length) {
     view.innerHTML = "<h1>Agents</h1><div class='empty'>No agents enrolled yet.</div>";
     return;
@@ -455,10 +458,17 @@ async function pageAgentDetail(view, id) {
 async function pageVulns(view) {
   setActiveNav("vulns");
   view.innerHTML = "<h1>Vulnerabilities</h1><p class='dim'>matching fleet inventory against debsecan feeds…</p>";
-  const data = await api("/api/v1/cves/fleet_hits");
-  if (!data.cves.length) {
+  let data;
+  try {
+    data = await api("/api/v1/cves/fleet_hits");
+  } catch (e) {
+    view.innerHTML = "<h1>Vulnerabilities</h1><div class='empty'>" + esc(e.message) + "</div>";
+    return;
+  }
+  const noInv = data.agents_no_inventory ?? [];
+  if (!Array.isArray(data.cves) || !data.cves.length) {
     view.innerHTML = "<h1>Vulnerabilities</h1><div class='empty'>No CVE hits across the fleet." +
-      (data.agents_no_inventory.length ? " (no inventory: " + esc(data.agents_no_inventory.join(", ")) + ")" : "") + "</div>";
+      (noInv.length ? " (no inventory: " + esc(noInv.join(", ")) + ")" : "") + "</div>";
     return;
   }
   view.innerHTML =
