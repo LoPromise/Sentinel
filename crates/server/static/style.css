@@ -54,6 +54,8 @@ th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--bor
   font-size: 13px; vertical-align: top; }
 th { color: var(--dim); font-weight: 600; font-size: 12px; text-transform: uppercase;
   letter-spacing: .5px; background: var(--panel2); }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--text); }
 tr:last-child td { border-bottom: none; }
 tr.clickable:hover td { background: var(--panel2); cursor: pointer; }
 .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }

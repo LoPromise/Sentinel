@@ -53,6 +53,56 @@ async function api(path, opts = {}) {
   return data;
 }
 
+/* ------------------------------------------------------- sortable tables */
+
+// Header click toggles asc/desc per table. `sortableTable(key, cols, rows,
+// rowHtml)` returns a placeholder div; call `mountTable(key)` once the
+// surrounding innerHTML is in the DOM. Sort state survives navigation.
+const sortState = {};
+const tableRenders = {};
+
+// severity/urgency strings -> comparable number (badges use the same map)
+const sevNum = (s) => {
+  s = (s || "").toLowerCase();
+  return s === "critical" ? 15 : s === "high" ? 10 : s === "medium" ? 6 : s === "low" ? 4 : 2;
+};
+
+function sortableTable(key, cols, rows, rowHtml) {
+  tableRenders[key] = () => {
+    const el = document.getElementById("tbl-" + key);
+    if (!el) return;
+    const st = sortState[key] || (sortState[key] = { col: 0, dir: 1 });
+    const col = cols[st.col] || cols[0];
+    const sorted = rows.slice().sort((a, b) => {
+      const va = col.val(a), vb = col.val(b);
+      const ea = va == null || va === "", eb = vb == null || vb === "";
+      if (ea && eb) return 0;
+      if (ea) return 1;            // empty/None always sorts last
+      if (eb) return -1;
+      if (col.num) return (va - vb) * st.dir;
+      return String(va).toLowerCase().localeCompare(String(vb).toLowerCase()) * st.dir;
+    });
+    el.innerHTML = "<table><tr>" +
+      cols.map((c, i) =>
+        "<th class='sortable' data-k='" + key + "' data-c='" + i + "'>" + c.label +
+        (st.col === i ? (st.dir === 1 ? " <span class='dim'>▲</span>" : " <span class='dim'>▼</span>") : "") +
+        "</th>").join("") +
+      "</tr>" + sorted.map(rowHtml).join("") + "</table>";
+  };
+  return "<div id='tbl-" + key + "'></div>";
+}
+
+function mountTable(key) { if (tableRenders[key]) tableRenders[key](); }
+
+document.addEventListener("click", (ev) => {
+  const th = ev.target.closest("th.sortable");
+  if (!th) return;
+  const key = th.dataset.k, c = +th.dataset.c;
+  const st = sortState[key] || (sortState[key] = { col: 0, dir: 1 });
+  if (st.col === c) st.dir = -st.dir; else { st.col = c; st.dir = 1; }
+  mountTable(key);
+});
+
 /* ------------------------------------------------------------ login UI */
 
 function showLogin() { $("#login").classList.remove("hidden"); $("#drawer").classList.add("hidden"); }
@@ -379,16 +429,24 @@ async function pageAgents(view) {
   ]);
   const hits = {};
   // /cves/fleet returns {feeds_loaded, suites, agents} since G5; the old
-  // bare-array shape is still accepted.
+  // bare-array shape is still accepted. cve_hits is a plain count now; older
+  // servers returned the hits array — accept both.
   const fleetRows = Array.isArray(fleet) ? fleet : (fleet.agents ?? []);
-  for (const f of fleetRows) if (Array.isArray(f.cve_hits)) hits[f.agent_id] = f.cve_hits.length;
+  for (const f of fleetRows) hits[f.agent_id] = Array.isArray(f.cve_hits) ? f.cve_hits.length : f.cve_hits;
   if (!agents.length) {
     view.innerHTML = "<h1>Agents</h1><div class='empty'>No agents enrolled yet.</div>";
     return;
   }
   view.innerHTML = "<h1>Agents</h1>" +
-    "<table><tr><th></th><th>agent</th><th>hostname</th><th>enrolled</th><th>last seen</th><th>CVE hits</th><th>rss</th></tr>" +
-    agents.map((a) => {
+    sortableTable("agents", [
+      { label: "", num: true, val: (a) => (a.last_seen_ms && Date.now() - a.last_seen_ms < 120000 ? 1 : 0) },
+      { label: "agent", val: (a) => a.agent_id },
+      { label: "hostname", val: (a) => a.hostname || "" },
+      { label: "enrolled", num: true, val: (a) => a.enrolled_ms },
+      { label: "last seen", num: true, val: (a) => a.last_seen_ms || 0 },
+      { label: "CVE hits", num: true, val: (a) => hits[a.agent_id] },
+      { label: "rss", num: true, val: (a) => a.last_rss_kb },
+    ], agents, (a) => {
       const on = a.last_seen_ms && Date.now() - a.last_seen_ms < 120000;
       const dot = a.last_seen_ms ? (on ? "on" : "off") : "unknown";
       const h = hits[a.agent_id];
@@ -401,7 +459,8 @@ async function pageAgents(view) {
         "<td>" + (h === undefined ? "<span class='dim'>no feed/inventory</span>" :
           (h > 0 ? "<b class='err'>" + h + "</b>" : "<span class='ok'>0</span>")) + "</td>" +
         "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td></tr>";
-    }).join("") + "</table>";
+    });
+  mountTable("agents");
 }
 
 async function pageAgentDetail(view, id) {
@@ -424,16 +483,22 @@ async function pageAgentDetail(view, id) {
         card(cves.feed_refreshed_ms ? fmtTime(cves.feed_refreshed_ms) : "—", "feed refreshed") +
       "</div>" +
       (cves.hits.length
-        ? "<table><tr><th>CVE</th><th>pkg</th><th>installed</th><th>fixed</th><th>status</th><th>urgency</th><th>CVSS</th></tr>" +
-          cves.hits.map((h) =>
+        ? sortableTable("agent-cves", [
+            { label: "CVE", val: (h) => h.cve },
+            { label: "pkg", val: (h) => h.binary_pkg },
+            { label: "installed", val: (h) => h.installed },
+            { label: "fixed", val: (h) => h.fixed_version || "" },
+            { label: "status", val: (h) => h.status },
+            { label: "urgency", num: true, val: (h) => sevNum(h.urgency) },
+            { label: "CVSS", num: true, val: (h) => h.nvd_score },
+          ], cves.hits, (h) =>
             "<tr><td class='mono'>" + esc(h.cve) + "</td>" +
             "<td class='mono'>" + esc(h.binary_pkg) + "</td>" +
             "<td class='mono'>" + esc(h.installed) + "</td>" +
             "<td>" + (h.fixed_version ? "<span class='badge fix'>" + esc(h.fixed_version) + "</span>" : "<span class='dim'>none</span>") + "</td>" +
             "<td>" + esc(h.status) + "</td>" +
-            "<td>" + lvlBadge(h.urgency === "critical" ? 15 : h.urgency === "high" ? 10 : h.urgency === "medium" ? 6 : 2) + "</td>" +
-            "<td>" + (h.nvd_score != null ? h.nvd_score.toFixed(1) + " " + esc(h.nvd_severity || "") : "—") + "</td></tr>"
-          ).join("") + "</table>"
+            "<td>" + lvlBadge(sevNum(h.urgency)) + "</td>" +
+            "<td>" + (h.nvd_score != null ? h.nvd_score.toFixed(1) + " " + esc(h.nvd_severity || "") : "—") + "</td></tr>")
         : "<div class='empty'>No CVE hits — packages match the feed.</div>");
   }
 
@@ -453,6 +518,7 @@ async function pageAgentDetail(view, id) {
         : "<div class='empty'>no SCA results</div>") +
       (fim.length ? "<h2>FIM changes (" + fim.length + ")</h2><div class='dim'>see events above</div>" : "") +
     "</div></div>";
+  mountTable("agent-cves");
 }
 
 async function pageVulns(view) {
@@ -491,18 +557,28 @@ async function pageVulns(view) {
     wire();
     return;
   }
+  const rows = data.cves.map((c, i) => ({ c, i }));
   view.innerHTML =
     hdr("(" + data.cves.length + " CVEs, suites: " + esc(data.suites.join(", ")) + ")") +
     (data.agents_no_inventory.length
       ? "<p class='warn'>agents without inventory: " + esc(data.agents_no_inventory.join(", ")) + "</p>" : "") +
-    "<table><tr><th></th><th>CVE</th><th>CVSS</th><th>severity</th><th>urgency</th><th>fix available?</th><th>agents</th><th>packages</th></tr>" +
-    data.cves.map((c, i) =>
-      "<tr class='clickable' onclick='toggleVuln(" + i + ")'>" +
+    sortableTable("vulns", [
+      { label: "", num: true, val: (r) => r.i },
+      { label: "CVE", val: (r) => r.c.cve },
+      { label: "CVSS", num: true, val: (r) => r.c.nvd_score },
+      { label: "severity", val: (r) => r.c.nvd_severity || "" },
+      { label: "urgency", num: true, val: (r) => sevNum(r.c.urgency) },
+      { label: "fix available?", num: true, val: (r) => (r.c.fixed_version ? 1 : 0) },
+      { label: "agents", num: true, val: (r) => r.c.agents.length },
+      { label: "packages", val: (r) => r.c.packages.map((p) => p.package).join(",") },
+    ], rows, (r) => {
+      const c = r.c, i = r.i;
+      return "<tr class='clickable' onclick='toggleVuln(" + i + ")'>" +
       "<td id='vuln-arrow-" + i + "'>▸</td>" +
       "<td class='mono'>" + esc(c.cve) + "</td>" +
       "<td>" + (c.nvd_score != null ? c.nvd_score.toFixed(1) : "—") + "</td>" +
       "<td>" + esc(c.nvd_severity || "—") + "</td>" +
-      "<td>" + lvlBadge(c.urgency === "critical" ? 15 : c.urgency === "high" ? 10 : c.urgency === "medium" ? 6 : 2) + "</td>" +
+      "<td>" + lvlBadge(sevNum(c.urgency)) + "</td>" +
       "<td>" + (c.fixed_version ? "<span class='badge fix'>" + esc(c.fixed_version) + "</span>" : "<span class='dim'>no</span>") + "</td>" +
       "<td>" + c.agents.length + "</td>" +
       "<td>" + c.packages.map((p) => esc(p.package) + "@" + esc(p.installed)).join(", ") + "</td></tr>" +
@@ -511,9 +587,10 @@ async function pageVulns(view) {
         c.agents.map((ag) => "<tr>" + c.packages.map((p) =>
           "<td class='mono'>" + esc(ag) + "</td><td class='mono'>" + esc(p.package) + "</td>" +
           "<td class='mono'>" + esc(p.installed) + "</td><td>" + esc(p.status) + "</td>").join("") + "</tr>").join("") +
-        "</table></td></tr>"
-    ).join("") + "</table>";
+        "</table></td></tr>";
+    });
   wire();
+  mountTable("vulns");
 }
 window.toggleVuln = (i) => {
   const row = $("#vuln-detail-" + i);
