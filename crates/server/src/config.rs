@@ -33,6 +33,27 @@ pub struct ServerConfig {
     /// M3/G3 malware scanner knobs (engine selection etc.).
     #[serde(default)]
     pub malware: MalwareConfig,
+    /// Periodic CVE feed refresh (debsecan + NVD) — the same code path as
+    /// the `refresh-feeds` CLI subcommand, plus the on-demand
+    /// POST /api/v1/cves/refresh endpoint.
+    #[serde(default)]
+    pub feeds: FeedsConfig,
+}
+
+/// Periodic feed refresh settings ([feeds]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedsConfig {
+    /// Refresh interval in hours (0 = off; CLI `refresh-feeds` only). The
+    /// timer's first tick fires at startup but skips the download when the
+    /// stored feeds are fresher than the interval.
+    pub refresh_hours: u64,
+}
+
+impl Default for FeedsConfig {
+    fn default() -> Self {
+        Self { refresh_hours: 12 }
+    }
 }
 
 /// M3/G3 malware scanner settings.
@@ -97,6 +118,7 @@ impl Default for ServerConfig {
             notifications: NotificationsConfig::default(),
             retention: RetentionConfig::default(),
             malware: MalwareConfig::default(),
+            feeds: FeedsConfig::default(),
         }
     }
 }

@@ -15,12 +15,15 @@
 //!   GET  /api/v1/rules — loaded decoders + rules
 //!   GET  /api/v1/events — newest events fleet-wide (dashboard ticker)
 //!   GET  /api/v1/cves/fleet_hits — fleet CVE hits grouped per CVE (admin)
+//!   POST /api/v1/cves/refresh — on-demand feed refresh (admin)
 //!   GET  /api/v1/enrollment_keys — list keys (admin); POST creates one
 //!   DELETE /api/v1/enrollment_keys/{key} — revoke a key (admin)
 //!   GET  /api/v1/ws — live alert/agent stream (WebSocket)
 //!   GET  /api/v1/stats — counters
 //!   GET  /api/v1/health — liveness
 //!   GET  / — embedded web UI (rust-embed static SPA)
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use utoipa::OpenApi as _;
 
@@ -64,6 +67,13 @@ pub struct ApiState {
     /// M5 (§4.9): auth config — when any password hash is set, every
     /// /api/v1 route except health/auth/enroll/static requires a session.
     pub auth: crate::config::AuthConfig,
+    /// server.toml path (None = defaults) — the on-demand refresh endpoint
+    /// reuses the `refresh-feeds` code path with it.
+    pub config_path: Option<PathBuf>,
+    /// Data directory (sentinel.db lives inside) — same purpose.
+    pub data_dir: PathBuf,
+    /// True while a feed refresh (timer or manual) is in flight.
+    pub refreshing: Arc<AtomicBool>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -77,6 +87,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/agents/{id}/cves", get(agent_cves))
         .route("/api/v1/cves/fleet", get(cves_fleet))
         .route("/api/v1/cves/fleet_hits", get(cves_fleet_hits))
+        .route("/api/v1/cves/refresh", post(cves_refresh))
         .route("/api/v1/alerts", get(alerts))
         .route("/api/v1/alerts/{id}/ack", post(alert_ack))
         .route("/api/v1/alerts/{id}/suppress", post(alert_suppress))
@@ -1883,6 +1894,67 @@ async fn events_fleet(
             )
                 .into_response()
         }
+    }
+}
+
+/// POST /api/v1/cves/refresh — on-demand feed refresh (admin). Runs the
+/// same debsecan+NVD refresh as the `refresh-feeds` CLI subcommand (feed
+/// errors keep the last-good rows). A refresh already in flight (timer or
+/// another click) short-circuits with 409. The response comes back when the
+/// refresh finishes — NVD can make it take a few minutes.
+#[utoipa::path(
+ post,
+ path = "/api/v1/cves/refresh",
+ tag = "cves",
+ responses(
+     (status = 200, description = "refresh finished (ok=false: feed error(s), last-good kept)"),
+     (status = 403, description = "admin role required"),
+     (status = 409, description = "a refresh is already running"),
+ ),
+)]
+async fn cves_refresh(
+    st: State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+) -> axum::response::Response {
+    if let Err(resp) = admin_gate(sess) {
+        return resp;
+    }
+    if st.refreshing.swap(true, Ordering::SeqCst) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "a feed refresh is already running"})),
+        )
+            .into_response();
+    }
+    let started = std::time::Instant::now();
+    let (cfg_path, dir) = (st.config_path.clone(), st.data_dir.clone());
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::refresh_feeds(cfg_path, Some(dir), vec![], None, None, false, None, None)
+    })
+    .await;
+    st.refreshing.store(false, Ordering::SeqCst);
+    match outcome {
+        Ok(Ok(true)) => Json(serde_json::json!({
+            "ok": true,
+            "took_ms": started.elapsed().as_millis(),
+        }))
+        .into_response(),
+        Ok(Ok(false)) => Json(serde_json::json!({
+            "ok": false,
+            "took_ms": started.elapsed().as_millis(),
+            "note": "feed error(s) — last-good data kept (see feed_meta)",
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("{e:#}")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("refresh task: {e}")})),
+        )
+            .into_response(),
     }
 }
 

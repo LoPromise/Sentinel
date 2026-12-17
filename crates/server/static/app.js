@@ -457,23 +457,42 @@ async function pageAgentDetail(view, id) {
 
 async function pageVulns(view) {
   setActiveNav("vulns");
-  view.innerHTML = "<h1>Vulnerabilities</h1><p class='dim'>matching fleet inventory against debsecan feeds…</p>";
+  // Header with a refresh button (admin only): triggers the same debsecan+NVD
+  // refresh as the `refresh-feeds` CLI; the response arrives when it finished.
+  const hdr = (extra) =>
+    "<h1>Vulnerabilities" +
+    (isAdmin() ? " <button id='v-refresh' style='float:right'>refresh feeds</button>" : "") +
+    (extra ? " <span class='dim' style='font-size:13px'>" + extra + "</span>" : "") +
+    "</h1>";
+  const wire = () => {
+    const b = $("#v-refresh");
+    if (!b) return;
+    b.onclick = async () => {
+      b.disabled = true;
+      b.textContent = "refreshing…";
+      try { await api("/api/v1/cves/refresh", { method: "POST" }); } catch (e) { /* re-render shows the outcome */ }
+      pageVulns(view);
+    };
+  };
+  view.innerHTML = hdr(null) + "<p class='dim'>matching fleet inventory against debsecan feeds…</p>";
+  wire();
   let data;
   try {
     data = await api("/api/v1/cves/fleet_hits");
   } catch (e) {
-    view.innerHTML = "<h1>Vulnerabilities</h1><div class='empty'>" + esc(e.message) + "</div>";
+    view.innerHTML = hdr(null) + "<div class='empty'>" + esc(e.message) + "</div>";
+    wire();
     return;
   }
   const noInv = data.agents_no_inventory ?? [];
   if (!Array.isArray(data.cves) || !data.cves.length) {
-    view.innerHTML = "<h1>Vulnerabilities</h1><div class='empty'>No CVE hits across the fleet." +
+    view.innerHTML = hdr(null) + "<div class='empty'>No CVE hits across the fleet." +
       (noInv.length ? " (no inventory: " + esc(noInv.join(", ")) + ")" : "") + "</div>";
+    wire();
     return;
   }
   view.innerHTML =
-    "<h1>Vulnerabilities <span class='dim' style='font-size:13px'>(" + data.cves.length + " CVEs, suites: " +
-      esc(data.suites.join(", ")) + ")</span></h1>" +
+    hdr("(" + data.cves.length + " CVEs, suites: " + esc(data.suites.join(", ")) + ")") +
     (data.agents_no_inventory.length
       ? "<p class='warn'>agents without inventory: " + esc(data.agents_no_inventory.join(", ")) + "</p>" : "") +
     "<table><tr><th></th><th>CVE</th><th>CVSS</th><th>severity</th><th>urgency</th><th>fix available?</th><th>agents</th><th>packages</th></tr>" +
@@ -494,6 +513,7 @@ async function pageVulns(view) {
           "<td class='mono'>" + esc(p.installed) + "</td><td>" + esc(p.status) + "</td>").join("") + "</tr>").join("") +
         "</table></td></tr>"
     ).join("") + "</table>";
+  wire();
 }
 window.toggleVuln = (i) => {
   const row = $("#vuln-detail-" + i);

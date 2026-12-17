@@ -22,6 +22,7 @@ mod tls_listener;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -313,6 +314,7 @@ async fn run(
     #[cfg(feature = "dhat")]
     let _dhat_profiler = dhat::Profiler::new_heap();
 
+    let config_path = config.clone();
     let cfg = load_config(config, data_dir, agent_listen, api_listen)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
 
@@ -586,6 +588,62 @@ async fn run(
         });
     }
 
+    // --- Periodic feed refresh (config [feeds].refresh_hours) ---
+    // debsecan + NVD through the same code path as the `refresh-feeds` CLI.
+    // The first tick fires at startup but skips the download when the stored
+    // feeds are fresher than the interval (restart-friendly). 0 disables the
+    // loop (CLI refresh only).
+    let feed_refreshing = Arc::new(AtomicBool::new(false));
+    if cfg.feeds.refresh_hours > 0 {
+        let interval_s = cfg.feeds.refresh_hours.saturating_mul(3600).max(60);
+        let interval_ms = interval_s as i64 * 1000;
+        let feed_cfg_path = config_path.clone();
+        let feed_dir = cfg.data_dir.clone();
+        let feed_db = Arc::clone(&db);
+        let feed_guard = Arc::clone(&feed_refreshing);
+        tokio::spawn(async move {
+            let fdir = feed_dir;
+            let fdb = feed_db;
+            let fguard = feed_guard;
+            let mut tick = tokio::time::interval(Duration::from_secs(interval_s));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut first = true;
+            loop {
+                tick.tick().await;
+                if first {
+                    first = false;
+                    let fresh = fdb
+                        .lock()
+                        .ok()
+                        .and_then(|c| advisory::get_feed_meta(&c, "debsecan_refreshed_ms"))
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .map(|ms| sentinel_common::now_ms().saturating_sub(ms) < interval_ms)
+                        .unwrap_or(false);
+                    if fresh {
+                        info!("feed refresh: stored feeds still fresh — timer armed");
+                        continue;
+                    }
+                }
+                if fguard.swap(true, Ordering::SeqCst) {
+                    info!("feed refresh: skipped (a refresh is already running)");
+                    continue;
+                }
+                let (fcfg, fdir) = (feed_cfg_path.clone(), fdir.clone());
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::refresh_feeds(fcfg, Some(fdir), vec![], None, None, false, None, None)
+                })
+                .await;
+                fguard.store(false, Ordering::SeqCst);
+                match res {
+                    Ok(Ok(true)) => info!("feed refresh: ok"),
+                    Ok(Ok(false)) => warn!("feed refresh: feed error(s) — last-good kept"),
+                    Ok(Err(e)) => warn!("feed refresh: {e:#}"),
+                    Err(e) => warn!("feed refresh: task join failed: {e}"),
+                }
+            }
+        });
+    }
+
     // --- HTTPS API + dashboard ---
     let api_tls = server_tls_config(&pki, None)?;
     let api_listener = TcpListener::bind(&cfg.api_listen)
@@ -603,6 +661,9 @@ async fn run(
         cve_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         agent_port: api_port,
         auth: cfg.auth.clone(),
+        config_path,
+        data_dir: cfg.data_dir.clone(),
+        refreshing: Arc::clone(&feed_refreshing),
     });
     info!("API + dashboard: https://{api_addr}");
 
