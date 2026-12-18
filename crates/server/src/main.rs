@@ -1228,6 +1228,9 @@ fn backfill_nvd(
             continue;
         }
         let url = format!("https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{year}.json.gz");
+        // NVD throttles rapid back-to-back feed downloads (503 / peer
+        // disconnect after ~7 consecutive requests) — pace the loop.
+        std::thread::sleep(std::time::Duration::from_secs(2));
         eprintln!("nvd backfill {year}: downloading {url} ...");
         match http_get_vec(&url, 256) {
             Err(e) => {
