@@ -446,6 +446,7 @@ async function pageAgents(view) {
       { label: "last seen", num: true, val: (a) => a.last_seen_ms || 0 },
       { label: "CVE hits", num: true, val: (a) => hits[a.agent_id] },
       { label: "rss", num: true, val: (a) => a.last_rss_kb },
+      { label: "", val: () => "" },
     ], agents, (a) => {
       const on = a.last_seen_ms && Date.now() - a.last_seen_ms < 120000;
       const dot = a.last_seen_ms ? (on ? "on" : "off") : "unknown";
@@ -458,9 +459,31 @@ async function pageAgents(view) {
         "<td>" + ago(a.last_seen_ms) + "</td>" +
         "<td>" + (h === undefined ? "<span class='dim'>no feed/inventory</span>" :
           (h > 0 ? "<b class='err'>" + h + "</b>" : "<span class='ok'>0</span>")) + "</td>" +
-        "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td></tr>";
+        "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td>" +
+        (isAdmin() ? "<td><button class='danger' data-del-agent='" + esc(a.agent_id) + "'>delete</button></td>" : "") +
+        "</tr>";
     });
   mountTable("agents");
+  wireAgentDelete();
+}
+
+/// Shared wiring for the per-row "delete agent" buttons (Agents + SCA pages):
+/// confirm, DELETE /api/v1/agents/{id}, re-render. stopPropagation keeps the
+/// row's detail-navigation from firing.
+function wireAgentDelete() {
+  if (!isAdmin()) return;
+  $$("[data-del-agent]").forEach((b) => {
+    b.onclick = async (ev) => {
+      ev.stopPropagation();
+      const id = b.dataset.delAgent;
+      if (!confirm("Delete agent " + id.slice(0, 13) + "…?\nRemoves the agent row and every stored event, alert, scan and result.")) return;
+      b.disabled = true;
+      try {
+        await api("/api/v1/agents/" + encodeURIComponent(id), { method: "DELETE" });
+      } catch (e) { alert("delete failed: " + e.message); }
+      loadView();
+    };
+  });
 }
 
 async function pageAgentDetail(view, id) {
@@ -806,7 +829,8 @@ async function pageSca(view) {
   const rows = await api("/api/v1/sca");
   view.innerHTML = "<h1>Policies / SCA</h1>" +
     (rows.length
-      ? "<table><tr><th>agent</th><th>policy</th><th>score</th><th>checks</th><th>last run</th></tr>" +
+      ? "<table><tr><th>agent</th><th>policy</th><th>score</th><th>checks</th><th>last run</th>" +
+        (isAdmin() ? "<th></th>" : "") + "</tr>" +
         rows.map((r) => {
           const pct = r.checks ? Math.round((r.passed / r.checks) * 100) : 0;
           return "<tr class='clickable' onclick=\"location.hash='#/sca/" + encodeURIComponent(r.agent_id) + "'\">" +
@@ -815,9 +839,12 @@ async function pageSca(view) {
             "<td>" + (pct >= 90 ? "<span class='ok'>" : pct >= 60 ? "<span class='warn'>" : "<span class='err'>") +
               pct + "%</span></td>" +
             "<td>" + r.passed + " / " + r.checks + "</td>" +
-            "<td>" + ago(r.last_ts_ms) + "</td></tr>";
+            "<td>" + ago(r.last_ts_ms) + "</td>" +
+            (isAdmin() ? "<td><button class='danger' data-del-agent='" + esc(r.agent_id) + "'>delete</button></td>" : "") +
+            "</tr>";
         }).join("") + "</table>"
       : "<div class='empty'>No SCA results yet.</div>");
+  wireAgentDelete();
 }
 
 async function pageScaDetail(view, id) {

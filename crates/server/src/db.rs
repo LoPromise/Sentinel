@@ -1391,6 +1391,57 @@ pub fn admin_count(conn: &Connection) -> Result<i64> {
     )
 }
 
+/// Per-table row counts removed by [`delete_agent`].
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+pub struct AgentDeleteCounts {
+    pub events: usize,
+    pub alerts: usize,
+    pub sca_results: usize,
+    pub malware_scans: usize,
+    pub anomaly_state: usize,
+    pub active_response_log: usize,
+    pub patch_runs: usize,
+    pub vuln_stats: usize,
+    pub agent_row: bool,
+}
+
+impl AgentDeleteCounts {
+    /// Rows removed from the data tables (the `agents` row itself excluded).
+    pub fn total(&self) -> usize {
+        self.events
+            + self.alerts
+            + self.sca_results
+            + self.malware_scans
+            + self.anomaly_state
+            + self.active_response_log
+            + self.patch_runs
+            + self.vuln_stats
+    }
+}
+
+/// Delete an agent and every row stored for it: events (the FTS5 shadow rows
+/// follow automatically via the AFTER DELETE trigger on `events`), alerts,
+/// SCA results, malware scans, anomaly state, the AR log, patch runs and
+/// vuln stats. Orphan data — an `agents` row already gone but events left
+/// behind by an out-of-band delete — is swept too, so ghosts visible in the
+/// UI can be cleaned through the API. Returns per-table counts; the caller
+/// maps "no row and nothing deleted" to 404.
+pub fn delete_agent(conn: &Connection, agent_id: &str) -> Result<AgentDeleteCounts> {
+    let del = |sql: &str| -> Result<usize> { Ok(conn.execute(sql, params![agent_id])?) };
+    let counts = AgentDeleteCounts {
+        events: del("DELETE FROM events WHERE agent_id = ?1")?,
+        alerts: del("DELETE FROM alerts WHERE agent_id = ?1")?,
+        sca_results: del("DELETE FROM sca_results WHERE agent_id = ?1")?,
+        malware_scans: del("DELETE FROM malware_scans WHERE agent_id = ?1")?,
+        anomaly_state: del("DELETE FROM anomaly_state WHERE agent_id = ?1")?,
+        active_response_log: del("DELETE FROM active_response_log WHERE agent_id = ?1")?,
+        patch_runs: del("DELETE FROM patch_runs WHERE agent_id = ?1")?,
+        vuln_stats: del("DELETE FROM vuln_stats WHERE agent_id = ?1")?,
+        agent_row: conn.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])? == 1,
+    };
+    Ok(counts)
+}
+
 /// Read one `anomaly_state` row's JSON payload (M4).
 pub fn get_anomaly_row(
     conn: &Connection,
@@ -1928,6 +1979,59 @@ mod tests {
             after < before,
             "expected the db file to shrink after sweep+vacuum: {before} -> {after}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_agent_cascades_and_sweeps_orphans() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-dbtest-delagent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("test.db")).unwrap();
+
+        conn.execute(
+            "INSERT INTO agents(agent_id, hostname, enrolled_ms, protocol_version) VALUES ('a1','host',1,1)",
+            [],
+        )
+        .unwrap();
+        for (i, kind) in ["auth", "auth"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO events(agent_id, kind, ts_ms, payload) VALUES (?1,?2,?3,?4)",
+                params!["a1", kind, 1000 + i as i64, "{\"n\":1}"],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO sca_results(agent_id, policy_id, check_id, passed, ts_ms) VALUES ('a1','cis-lite','c1',1,1000)",
+            [],
+        )
+        .unwrap();
+
+        let counts = delete_agent(&conn, "a1").unwrap();
+        assert!(counts.agent_row);
+        assert_eq!(counts.events, 2);
+        assert_eq!(counts.sca_results, 1);
+        // FTS shadow rows followed the events delete.
+        let fts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events_fts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts, 0, "fts shadow rows left behind");
+
+        // Orphan sweep: data without an agents row still deletes.
+        conn.execute(
+            "INSERT INTO sca_results(agent_id, policy_id, check_id, passed, ts_ms) VALUES ('ghost','cis-lite','c1',0,1000)",
+            [],
+        )
+        .unwrap();
+        let ghost = delete_agent(&conn, "ghost").unwrap();
+        assert!(!ghost.agent_row);
+        assert_eq!(ghost.sca_results, 1);
+
+        // Unknown agent: nothing matched.
+        let none = delete_agent(&conn, "nobody").unwrap();
+        assert!(!none.agent_row);
+        assert_eq!(none.total(), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

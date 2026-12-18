@@ -4,6 +4,7 @@
 //!   POST /api/v1/enroll — exchange enrollment key for client cert
 //!   GET  /api/v1/agents — fleet list
 //!   GET  /api/v1/agents/{id}/events  — recent events (limit query param)
+//!   DELETE /api/v1/agents/{id}       — delete an agent + all its stored data (admin)
 //!   GET  /api/v1/agents/{id}/inventory — latest inventory snapshot
 //!   GET  /api/v1/alerts — recent alerts (filters + ack/suppress state)
 //!   POST /api/v1/alerts/{id}/ack — acknowledge an alert (admin)
@@ -85,6 +86,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/agents/{id}/events", get(agent_events))
         .route("/api/v1/agents/{id}/inventory", get(agent_inventory))
         .route("/api/v1/agents/{id}/cves", get(agent_cves))
+        .route("/api/v1/agents/{id}", delete(agent_delete))
         .route("/api/v1/cves/fleet", get(cves_fleet))
         .route("/api/v1/cves/fleet_hits", get(cves_fleet_hits))
         .route("/api/v1/cves/refresh", post(cves_refresh))
@@ -981,6 +983,57 @@ async fn agent_inventory(
 pub struct CvesQuery {
     /// Restrict matching to these suites; default: every suite in the feed store.
     pub suite: Option<Vec<String>>,
+}
+
+/// Delete an agent and everything stored for it: events (the FTS5 shadow
+/// rows follow via the AFTER DELETE trigger on `events`), alerts, SCA
+/// results, malware scans, anomaly state, the AR log, patch runs and vuln
+/// stats. Admin only. Orphan data left by an out-of-band delete is swept
+/// too; 404 only when the id matched nothing at all.
+#[utoipa::path(
+ delete,
+ path = "/api/v1/agents/{id}",
+ tag = "agents",
+ params(("id" = String, Path, description = "agent id (live row or orphan data)")),
+ responses(
+ (status = 200, description = "deleted; body carries per-table counts"),
+ (status = 401, description = "not authenticated"),
+ (status = 403, description = "admin role required"),
+ (status = 404, description = "no such agent and no stored data"),
+ ),
+)]
+async fn agent_delete(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    match db::delete_agent(&conn, &id) {
+        Ok(counts) if counts.agent_row || counts.total() > 0 => {
+            info!("agent {id} deleted: {} data rows", counts.total());
+            Json(serde_json::json!({
+                "agent_id": id,
+                "deleted": true,
+                "counts": counts,
+            }))
+            .into_response()
+        }
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no such agent" })),
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("delete_agent: {e}");
+            db_err()
+        }
+    }
 }
 
 /// CVE findings for one agent: matches its latest package inventory against
@@ -2700,7 +2753,7 @@ async fn docs_html() -> axum::response::Response {
  paths(
  health, stats, events_fleet, search, ws,
  agents, agent_events, agent_inventory,
- agent_cves, cves_fleet, cves_fleet_hits,
+ agent_cves, agent_delete, cves_fleet, cves_fleet_hits,
  alerts, alert_ack, alert_suppress, alert_clear_state,
  sca_fleet, sca_agent,
  malware_scans,
@@ -2741,6 +2794,7 @@ mod openapi_tests {
         for p in [
             "/api/v1/health",
             "/api/v1/enroll",
+            "/api/v1/agents/{id}",
             "/api/v1/agents/{id}/cves",
             "/api/v1/cves/fleet_hits",
             "/api/v1/alerts/{id}/suppress",
@@ -2763,6 +2817,6 @@ mod openapi_tests {
         ] {
             assert!(paths.contains_key(p), "missing path {p}");
         }
-        assert!(paths.len() >= 33, "only {} paths documented", paths.len());
+        assert!(paths.len() >= 34, "only {} paths documented", paths.len());
     }
 }
