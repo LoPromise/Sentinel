@@ -50,22 +50,26 @@ pub fn parse_apt_summary(output: &str) -> Option<(u32, u32, u32, u32)> {
 }
 
 /// Run one apt phase, returning (exit code or None on spawn/timeout,
-/// merged stdout+stderr).
-async fn run_apt(args: &[&str]) -> (Option<i32>, String) {
+/// stdout, stderr). The streams stay separate: apt writes its summary
+/// line to stdout while dpkg/trigger noise lands on stderr, and a
+/// sequential merge buries the summary under the stderr tail (the live
+/// BlackNas run lost its package counts exactly that way).
+async fn run_apt(args: &[&str]) -> (Option<i32>, String, String) {
     let fut = tokio::process::Command::new("apt-get")
         .args(args)
         .env("DEBIAN_FRONTEND", "noninteractive")
         .stdin(std::process::Stdio::null())
         .output();
     match tokio::time::timeout(APT_TIMEOUT, fut).await {
-        Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
-            (out.status.code(), text)
-        }
-        Ok(Err(e)) => (None, format!("apt-get spawn error: {e}")),
+        Ok(Ok(out)) => (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        Ok(Err(e)) => (None, String::new(), format!("apt-get spawn error: {e}")),
         Err(_) => (
             None,
+            String::new(),
             format!("apt-get timed out ({} min cap)", APT_TIMEOUT.as_secs() / 60),
         ),
     }
@@ -85,19 +89,19 @@ fn tail_str(s: &str) -> String {
 /// The full auto-patch run: update, then upgrade, then report everything.
 pub async fn run_auto_patch(request_id: String) -> PatchReport {
     let start = Instant::now();
-    let (upd_code, upd_out) = run_apt(&["update", "-qq"]).await;
+    let (upd_code, upd_out, upd_err) = run_apt(&["update", "-qq"]).await;
     if upd_code != Some(0) {
         return build_report(
             request_id,
             "update_failed",
             upd_code,
-            &upd_out,
+            &format!("{upd_out}{upd_err}"),
             start,
             None,
             false,
         );
     }
-    let (up_code, up_out) = run_apt(&[
+    let (up_code, up_out, up_err) = run_apt(&[
         "-y",
         "upgrade",
         "-o",
@@ -106,8 +110,10 @@ pub async fn run_auto_patch(request_id: String) -> PatchReport {
         "Dpkg::Options::=--force-confold",
     ])
     .await;
-    let combined = format!("{upd_out}\n{up_out}");
-    let summary = parse_apt_summary(&up_out);
+    let combined = format!("{upd_out}{upd_err}\n{up_out}{up_err}");
+    // The summary lives on stdout; parse each stream separately — the
+    // merged text buries it under stderr (see run_apt doc).
+    let summary = parse_apt_summary(&up_out).or_else(|| parse_apt_summary(&up_err));
     let reboot = reboot_required("/var/run/reboot-required");
     let status = if up_code == Some(0) {
         "ok"

@@ -652,12 +652,18 @@ function vulnChart(byDay, days) {
   ];
   const lines = series.map(([k, c]) =>
     "<path d='" + line(k) + "' fill='none' stroke='" + c + "' stroke-width='1.6'/>").join("");
+  // A lone snapshot is a bare moveTo — nothing renders — so draw dots.
+  const dots = days.length === 1
+    ? series.map(([k, c]) =>
+        "<circle cx='" + x(0).toFixed(1) + "' cy='" + y(byDay[days[0]][k]).toFixed(1) +
+        "' r='3.2' fill='" + c + "'/>").join("")
+    : "";
   const legend = series.map(([k, c, lbl]) =>
     "<span class='leg'><span class='legdot' style='background:" + c + "'></span>" + lbl + "</span>").join(" ");
   return "<div class='chartwrap'><svg viewBox='0 0 " + W + " " + H + "' class='chart' role='img'>" +
     grid +
     "<path d='" + area + "' fill='rgba(201,209,217,0.08)'/>" +
-    lines + xlab + "</svg><div class='legend'>" + legend + "</div></div>";
+    lines + dots + xlab + "</svg><div class='legend'>" + legend + "</div></div>";
 }
 
 function vulnGlance(vs, pcfg, runs, agents) {

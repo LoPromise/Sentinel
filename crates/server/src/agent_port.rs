@@ -512,23 +512,19 @@ impl AgentPort {
             }
         };
         let conn = &guard;
-        let suites_json: Option<String> = conn
-            .query_row(
-                "SELECT value FROM feed_meta WHERE key = 'suites'",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        let suite_refs: Vec<String> = suites_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
+        // Suites come from the debsecan feed store (feed_meta 'suites' is a
+        // comma-joined list, not JSON — stored_suites is the canonical reader).
+        let suite_refs: Vec<String> = crate::debsecan::stored_suites(conn).unwrap_or_default();
         if suite_refs.is_empty() {
+            info!("vuln snapshot {agent_id}: skipped (no suites in the feed store)");
             return; // feeds not loaded yet
         }
         let inv = match db::latest_inventory_with_ts(conn, agent_id) {
             Ok(Some(v)) => v,
-            _ => return,
+            other => {
+                info!("vuln snapshot {agent_id}: skipped (no inventory: {other:?})");
+                return;
+            }
         };
         let packages = crate::api::payload_packages(&inv.1);
         let refs: Vec<&str> = suite_refs.iter().map(String::as_str).collect();
@@ -547,22 +543,31 @@ impl AgentPort {
             })
             .unwrap_or_default();
         let (mut crit, mut high, mut med, mut low, mut kev) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        // Severity comes from the NVD store (debsecan urgency is sparse —
+        // ~92% of entries carry none), same source the fleet UI shows.
+        let mut sev_stmt = conn
+            .prepare("SELECT severity FROM nvd_cve WHERE cve_id = ?1")
+            .ok();
         for h in &report.hits {
-            match h.urgency.as_str() {
-                "critical" => crit += 1,
-                "high" => high += 1,
-                "medium" => med += 1,
-                "low" => low += 1,
-                _ => {}
-            }
             if kev_ids.contains(&h.cve) {
                 kev += 1;
+            }
+            if let Some(stmt) = sev_stmt.as_mut() {
+                if let Ok(sev) = stmt.query_row([h.cve.as_str()], |r| r.get::<_, String>(0)) {
+                    match sev.as_str() {
+                        "CRITICAL" => crit += 1,
+                        "HIGH" => high += 1,
+                        "MEDIUM" => med += 1,
+                        "LOW" => low += 1,
+                        _ => {}
+                    }
+                }
             }
         }
         let day_ms = today_ms();
         if let Err(e) = conn.execute(
             "INSERT INTO vuln_stats(day_ms, agent_id, hits, critical, high, medium, low, kev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(day_ms, agent_id) DO UPDATE SET
                hits = excluded.hits, critical = excluded.critical, high = excluded.high,
                medium = excluded.medium, low = excluded.low, kev = excluded.kev",
@@ -578,6 +583,9 @@ impl AgentPort {
             ],
         ) {
             warn!(agent = %agent_id, "vuln_stats upsert failed: {e}");
+        } else {
+            info!(agent = %agent_id, "vuln snapshot stored: hits={} crit={} high={} med={} low={} kev={}",
+                report.hits.len(), crit, high, med, low, kev);
         }
     }
 
@@ -593,6 +601,7 @@ impl AgentPort {
             };
             db::list_agents(&guard).unwrap_or_default()
         };
+        info!("vuln snapshot round: {} agents", agents.len());
         for a in &agents {
             self.snapshot_vulns(&a.agent_id);
         }
