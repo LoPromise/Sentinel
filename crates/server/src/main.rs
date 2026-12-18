@@ -630,6 +630,12 @@ async fn run(
     }
 
     // --- Periodic feed refresh (config [feeds].refresh_hours) ---
+    // Shared per-agent match cache (agent_id → (inventory_ts, hits)) for
+    // /cves/fleet and /cves/fleet_hits. Cleared after every feed refresh:
+    // new debsecan/NVD/KEV rows change which CVEs hit and their scores.
+    let cve_cache: Arc<
+        Mutex<std::collections::HashMap<String, (i64, Vec<crate::advisory::CveHit>)>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
     // debsecan + NVD through the same code path as the `refresh-feeds` CLI.
     // The first tick fires at startup but skips the download when the stored
     // feeds are fresher than the interval (restart-friendly). 0 disables the
@@ -642,6 +648,7 @@ async fn run(
         let feed_dir = cfg.data_dir.clone();
         let feed_db = Arc::clone(&db);
         let feed_guard = Arc::clone(&feed_refreshing);
+        let feed_cache = Arc::clone(&cve_cache);
         tokio::spawn(async move {
             let fdir = feed_dir;
             let fdb = feed_db;
@@ -675,6 +682,9 @@ async fn run(
                 })
                 .await;
                 fguard.store(false, Ordering::SeqCst);
+                // Feeds changed (or were attempted): recompute matches so
+                // fresh scores/KEV flags reach the fleet views.
+                feed_cache.lock().unwrap().clear();
                 match res {
                     Ok(Ok(true)) => info!("feed refresh: ok"),
                     Ok(Ok(false)) => warn!("feed refresh: feed error(s) — last-good kept"),
@@ -699,7 +709,7 @@ async fn run(
         agent_listen: cfg.agent_listen.clone(),
         rules: Arc::clone(&rules),
         ws_tx: ws_tx.clone(),
-        cve_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        cve_cache,
         agent_port: api_port,
         auth: cfg.auth.clone(),
         config_path,

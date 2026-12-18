@@ -1933,6 +1933,9 @@ async fn cves_refresh(
     })
     .await;
     st.refreshing.store(false, Ordering::SeqCst);
+    // Feeds changed (or were attempted): drop the per-agent match cache so
+    // the next fleet view re-matches with fresh scores/KEV flags.
+    st.cve_cache.lock().unwrap().clear();
     match outcome {
         Ok(Ok(true)) => Json(serde_json::json!({
             "ok": true,
