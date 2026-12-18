@@ -612,6 +612,8 @@ async fn run(
                                 alerts_ms: cutoff(days("alerts")),
                                 malware_scans_ms: cutoff(days("malware_scans")),
                                 active_response_log_ms: cutoff(days("active_response_log")),
+                                patch_runs_ms: cutoff(days("patch_runs")),
+                                vuln_stats_ms: cutoff(days("vuln_stats")),
                             },
                             vacuum_pages: rc.vacuum_pages,
                         };
@@ -690,6 +692,104 @@ async fn run(
                     Ok(Ok(false)) => warn!("feed refresh: feed error(s) — last-good kept"),
                     Ok(Err(e)) => warn!("feed refresh: {e:#}"),
                     Err(e) => warn!("feed refresh: task join failed: {e}"),
+                }
+            }
+        });
+    }
+
+    // --- Post-M10: auto-patch schedule + daily vuln snapshot timer ---
+    // One 5-minute tick loop: snapshots every agent's vulnerability counts
+    // once per UTC day (feeds the /stats/vulns chart), and dispatches the
+    // first-party apt_upgrade command to every agent when the UI-configured
+    // interval elapses (settings table, key "auto_patch").
+    {
+        let port = api_port.clone();
+        let tdb = Arc::clone(&db);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(300));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut snap_day = 0i64;
+            loop {
+                tokio::select! {
+                    _ = agent_port::shutdown_now(&mut shutdown) => break,
+                    _ = tick.tick() => {
+                        let now = sentinel_common::now_ms().max(0) as i64;
+                        // 1) vuln snapshot: once per UTC day (first tick
+                        //    at startup, so the chart has data immediately).
+                        let day = now.div_euclid(86_400_000);
+                        if day != snap_day {
+                            snap_day = day;
+                            port.snapshot_vulns_all();
+                        }
+                        // 2) auto-patch: due?
+                        let interval_h = {
+                            let g = match tdb.lock() {
+                                Ok(g) => g,
+                                Err(_) => continue,
+                            };
+                            let cfg = crate::api::read_patch_config(&g);
+                            if !crate::api::patch_due(&cfg, now) {
+                                continue;
+                            }
+                            cfg.interval_hours
+                        };
+                        let agents = {
+                            let g = match tdb.lock() {
+                                Ok(g) => g,
+                                Err(_) => continue,
+                            };
+                            db::list_agents(&g).unwrap_or_default()
+                        };
+                        let mut delivered_n = 0usize;
+                        for a in &agents {
+                            let request_id = uuid::Uuid::new_v4().to_string();
+                            {
+                                let g = match tdb.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => continue,
+                                };
+                                if let Err(e) = g.execute(
+                                    "INSERT INTO patch_runs(request_id, agent_id, status, requested_ms)
+                                     VALUES (?1, ?2, 'requested', ?3)",
+                                    rusqlite::params![request_id, a.agent_id, now],
+                                ) {
+                                    warn!("patch_runs insert failed: {e}");
+                                    continue;
+                                }
+                            }
+                            let delivered = port.send_command(
+                                &a.agent_id,
+                                sentinel_common::ServerMsg::Command {
+                                    name: "apt_upgrade".into(),
+                                    args: serde_json::json!({"request_id": request_id}),
+                                },
+                            );
+                            if delivered {
+                                delivered_n += 1;
+                            } else if let Ok(g) = tdb.lock() {
+                                let _ = g.execute(
+                                    "UPDATE patch_runs SET status = 'no_agent', finished_ms = ?2
+                                     WHERE request_id = ?1",
+                                    rusqlite::params![request_id, now],
+                                );
+                                warn!(agent = %a.agent_id, "auto-patch not delivered (agent offline?)");
+                            }
+                        }
+                        // Stamp the schedule (even a fully offline round counts,
+                        // so a dead agent does not retrigger every 5 minutes).
+                        if let Ok(g) = tdb.lock() {
+                            let mut cfg = crate::api::read_patch_config(&g);
+                            cfg.last_run_ms = now;
+                            if let Err(e) = crate::api::write_patch_config(&g, &cfg) {
+                                warn!("auto-patch config stamp failed: {e}");
+                            }
+                        }
+                        info!(
+                            agents = agents.len(), delivered = delivered_n,
+                            "auto-patch round dispatched (interval {interval_h} h)"
+                        );
+                    }
                 }
             }
         });

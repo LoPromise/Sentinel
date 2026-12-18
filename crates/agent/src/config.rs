@@ -64,6 +64,11 @@ pub struct AgentConfig {
     /// Default: "active_response.log" in the working directory.
     #[serde(default)]
     pub ar_audit_path: Option<String>,
+    /// Auto-patch (post-M10): accept the server-pushed first-party
+    /// `apt_upgrade` command (apt-get update + apt-get -y upgrade).
+    /// Default ON — the command is fixed argv over the mTLS channel and
+    /// the schedule lives server-side; this is the local kill switch.
+    pub auto_patch: bool,
     /// M7: journald log source — follow the systemd journal via
     /// `journalctl -f -o json` and ship entries through the same "log"
     /// event path as file tailing. Each entry is rebuilt syslog-style
@@ -108,6 +113,7 @@ impl Default for AgentConfig {
             ar_max_per_hour: 10,
             ar_allowlist_path: None,
             ar_audit_path: None,
+            auto_patch: true,
             journald_enabled: false,
             journald_units: Vec::new(),
             journald_cursor: default_journald_cursor(),

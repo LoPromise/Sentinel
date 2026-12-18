@@ -87,6 +87,36 @@ CREATE TABLE IF NOT EXISTS kev_cve (
     ransomware  INTEGER NOT NULL DEFAULT 0,
     description TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS patch_runs (
+    request_id      TEXT PRIMARY KEY,
+    agent_id        TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'requested',
+    requested_ms    INTEGER NOT NULL DEFAULT 0,
+    finished_ms     INTEGER NOT NULL DEFAULT 0,
+    exit_code       INTEGER,
+    upgraded        INTEGER,
+    newly_installed INTEGER,
+    removed         INTEGER,
+    not_upgraded    INTEGER,
+    reboot_required INTEGER NOT NULL DEFAULT 0,
+    output_tail     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_patch_runs_agent ON patch_runs(agent_id, requested_ms DESC);
+CREATE TABLE IF NOT EXISTS vuln_stats (
+    day_ms   INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    hits     INTEGER NOT NULL DEFAULT 0,
+    critical INTEGER NOT NULL DEFAULT 0,
+    high     INTEGER NOT NULL DEFAULT 0,
+    medium   INTEGER NOT NULL DEFAULT 0,
+    low      INTEGER NOT NULL DEFAULT 0,
+    kev      INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day_ms, agent_id)
+);
 CREATE TABLE IF NOT EXISTS debsecan_vulns (
     suite            TEXT NOT NULL,
     pkg              TEXT NOT NULL,
@@ -234,6 +264,20 @@ pub enum DbWrite {
     ScaUpsert {
         rows: Vec<ScaResultRow>,
     },
+    /// Auto-patch (post-M10): the agent's apt report arrived — complete the
+    /// `patch_runs` row. (The request row is inserted by the API/timer.)
+    PatchComplete {
+        request_id: String,
+        status: String,
+        exit_code: Option<i64>,
+        upgraded: Option<i64>,
+        newly_installed: Option<i64>,
+        removed: Option<i64>,
+        not_upgraded: Option<i64>,
+        reboot_required: bool,
+        output_tail: String,
+        finished_ms: i64,
+    },
     /// M4 (§4.8): the agent's execution report arrived — complete the row.
     /// (The request row itself is inserted directly by the API handler.)
     ArComplete {
@@ -264,6 +308,8 @@ pub struct RetentionCutoffs {
     pub alerts_ms: i64,
     pub malware_scans_ms: i64,
     pub active_response_log_ms: i64,
+    pub patch_runs_ms: i64,
+    pub vuln_stats_ms: i64,
 }
 
 /// Rows deleted by one retention sweep.
@@ -273,11 +319,18 @@ pub struct RetentionStats {
     pub alerts: u64,
     pub malware_scans: u64,
     pub active_response_log: u64,
+    pub patch_runs: u64,
+    pub vuln_stats: u64,
 }
 
 impl RetentionStats {
     pub fn total(&self) -> u64 {
-        self.events + self.alerts + self.malware_scans + self.active_response_log
+        self.events
+            + self.alerts
+            + self.malware_scans
+            + self.active_response_log
+            + self.patch_runs
+            + self.vuln_stats
     }
 }
 
@@ -308,6 +361,14 @@ pub fn retention_sweep(
         active_response_log: conn.execute(
             "DELETE FROM active_response_log WHERE ts_ms < ?1",
             params![cutoffs.active_response_log_ms],
+        )? as u64,
+        patch_runs: conn.execute(
+            "DELETE FROM patch_runs WHERE requested_ms < ?1",
+            params![cutoffs.patch_runs_ms],
+        )? as u64,
+        vuln_stats: conn.execute(
+            "DELETE FROM vuln_stats WHERE day_ms < ?1",
+            params![cutoffs.vuln_stats_ms],
         )? as u64,
     };
     let mut reclaimed = 0u64;
@@ -485,6 +546,7 @@ pub fn spawn_writer(
                                 DbWrite::AnomalyPersist { rows } => rows.len(),
                                 DbWrite::ScaUpsert { rows } => rows.len(),
                                 DbWrite::ArComplete { .. } => 1,
+                                DbWrite::PatchComplete { .. } => 1,
                                 DbWrite::RetentionSweep { .. } | DbWrite::WalCheckpoint => 0,
                             };
                             buf.push(m);
@@ -657,6 +719,19 @@ fn flush(
                     }
                 }
             }
+            DbWrite::PatchComplete { request_id, status, exit_code, upgraded, newly_installed, removed, not_upgraded, reboot_required, output_tail, finished_ms } => {
+                if let Err(e) = tx.execute(
+                    "UPDATE patch_runs
+                     SET status=?2, exit_code=?3, upgraded=?4, newly_installed=?5,
+                         removed=?6, not_upgraded=?7, reboot_required=?8, output_tail=?9,
+                         finished_ms=?10
+                     WHERE request_id=?1",
+                    params![request_id, status, exit_code, upgraded, newly_installed,
+                             removed, not_upgraded, reboot_required as i64, output_tail, finished_ms],
+                ) {
+                    warn!("patch_runs complete failed: {e}");
+                }
+            }
             DbWrite::ArComplete { request_id, status, exit_code, output, reason, completed_ms, argv } => {
                 if let Err(e) = tx.execute(
                     "UPDATE active_response_log
@@ -670,8 +745,9 @@ fn flush(
             DbWrite::RetentionSweep { cutoffs, vacuum_pages } => {
                 match retention_sweep(&tx, &cutoffs, vacuum_pages) {
                     Ok(s) if s.total() > 0 => info!(
-                        "retention sweep: deleted {} rows (events={} alerts={} scans={} ar={})",
-                        s.total(), s.events, s.alerts, s.malware_scans, s.active_response_log
+                        "retention sweep: deleted {} rows (events={} alerts={} scans={} ar={} patches={} vulnstats={})",
+                        s.total(), s.events, s.alerts, s.malware_scans, s.active_response_log,
+                        s.patch_runs, s.vuln_stats
                     ),
                     Ok(_) => {}
                     Err(e) => warn!("retention sweep failed: {e}"),
@@ -1491,6 +1567,30 @@ pub fn backup(src_db: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Control-plane settings (auto-patch schedule + sweep/snapshot bookkeeping).
+// ---------------------------------------------------------------------------
+
+/// Read one settings value (None when unset).
+pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+/// Write one settings value (insert or replace).
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES (?1, ?2)\
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1671,6 +1771,28 @@ mod tests {
                 [],
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO patch_runs(request_id, agent_id, status, requested_ms)
+                 VALUES ('p1','a1','ok',1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO patch_runs(request_id, agent_id, status, requested_ms)
+                 VALUES ('p2','a1','ok',5000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vuln_stats(day_ms, agent_id, hits) VALUES (1000,'a1',5)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vuln_stats(day_ms, agent_id, hits) VALUES (5000,'a1',3)",
+                [],
+            )
+            .unwrap();
             // State tables must never be swept.
             conn.execute(
                 "INSERT INTO agents(agent_id, hostname, enrolled_ms, last_seen_ms) VALUES ('a1','host',1000,5000)", [],
@@ -1681,13 +1803,17 @@ mod tests {
                 alerts_ms: 3000,
                 malware_scans_ms: 3000,
                 active_response_log_ms: 3000,
+                patch_runs_ms: 3000,
+                vuln_stats_ms: 3000,
             };
             let stats = retention_sweep(&conn, &cutoffs, 0).unwrap();
             assert_eq!(stats.events, 1);
             assert_eq!(stats.alerts, 1);
             assert_eq!(stats.malware_scans, 1);
             assert_eq!(stats.active_response_log, 1);
-            assert_eq!(stats.total(), 4);
+            assert_eq!(stats.patch_runs, 1);
+            assert_eq!(stats.vuln_stats, 1);
+            assert_eq!(stats.total(), 6);
 
             // FTS shadow table stays in sync via the delete trigger.
             let fts_old: i64 = conn
@@ -1785,6 +1911,8 @@ mod tests {
                 alerts_ms: i64::MAX,
                 malware_scans_ms: i64::MAX,
                 active_response_log_ms: i64::MAX,
+                patch_runs_ms: i64::MAX,
+                vuln_stats_ms: i64::MAX,
             };
             let stats = retention_sweep(&conn, &cutoffs, 1_000_000).unwrap();
             assert_eq!(stats.events, 20_000);

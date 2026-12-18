@@ -8,6 +8,7 @@ mod config;
 mod enroll;
 mod fim;
 mod journald;
+mod patch;
 mod rootcheck;
 mod runtime;
 mod sca;

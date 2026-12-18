@@ -36,7 +36,7 @@ use axum::{Json, Router};
 use rusqlite::Connection;
 use rust_embed::RustEmbed;
 use sentinel_common::{EnrollRequest, EnrollResponse, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -110,6 +110,14 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/ws", get(ws))
         .route("/api/v1/stats", get(stats))
+        // Post-M10: auto-patch (scheduled apt upgrade) + vuln stats chart
+        .route(
+            "/api/v1/patch/config",
+            get(patch_config_get).put(patch_config_put),
+        )
+        .route("/api/v1/patch/runs", get(patch_runs))
+        .route("/api/v1/patch/run", post(patch_run))
+        .route("/api/v1/stats/vulns", get(stats_vulns))
         // M5 auth (§4.9)
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/logout", post(auth_logout))
@@ -1074,7 +1082,7 @@ async fn agent_cves(
 /// source?, source_version?}]}}; a bare array under "packages" is accepted
 /// too (older/test payloads). Missing `source`/`source_version` fall back to
 /// the binary name/version, exactly like debsecan's own rate_system.
-fn payload_packages(payload: &serde_json::Value) -> Vec<debsecan::InstalledPkg> {
+pub(crate) fn payload_packages(payload: &serde_json::Value) -> Vec<debsecan::InstalledPkg> {
     let arr = payload
         .get("packages")
         .and_then(|p| p.get("packages"))
@@ -1562,6 +1570,358 @@ async fn active_response(
         ),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Post-M10: auto-patch (scheduled apt upgrade) + vulnerability stats
+// ---------------------------------------------------------------------------
+
+/// Auto-patch schedule state, persisted as JSON in the `settings` table
+/// (key `auto_patch`). UI-settable; the server timer drives the schedule
+/// and pushes the first-party `apt_upgrade` command to every agent.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PatchConfig {
+    /// Server-side schedule on/off (agents carry their own kill switch
+    /// via `[auto_patch] auto_patch` in agent.toml).
+    pub enabled: bool,
+    /// Run interval in hours (clamped 1..=720). Default 24.
+    pub interval_hours: u32,
+    /// Epoch ms of the last dispatched round (0 = never).
+    pub last_run_ms: i64,
+    /// Status of the most recent report ("", "ok", "update_failed",
+    /// "upgrade_failed", "no_agent").
+    pub last_status: String,
+    /// Epoch ms of the most recent report (0 = none).
+    pub last_done_ms: i64,
+}
+
+const PATCH_CFG_KEY: &str = "auto_patch";
+
+/// Read the auto-patch config (defaults when unset or corrupt).
+pub fn read_patch_config(conn: &rusqlite::Connection) -> PatchConfig {
+    let j: serde_json::Value = db::get_setting(conn, PATCH_CFG_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    PatchConfig {
+        enabled: j.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+        interval_hours: j
+            .get("interval_hours")
+            .and_then(|v| v.as_u64())
+            .map(|h| h.clamp(1, 720) as u32)
+            .unwrap_or(24),
+        last_run_ms: j.get("last_run_ms").and_then(|v| v.as_i64()).unwrap_or(0),
+        last_status: j
+            .get("last_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        last_done_ms: j.get("last_done_ms").and_then(|v| v.as_i64()).unwrap_or(0),
+    }
+}
+
+/// Persist the auto-patch config.
+pub fn write_patch_config(conn: &rusqlite::Connection, cfg: &PatchConfig) -> anyhow::Result<()> {
+    db::set_setting(conn, PATCH_CFG_KEY, &serde_json::to_string(cfg)?)
+}
+
+/// Schedule gate for the timer: enabled and last run older than the interval.
+pub fn patch_due(cfg: &PatchConfig, now_ms: i64) -> bool {
+    cfg.enabled
+        && now_ms.saturating_sub(cfg.last_run_ms)
+            >= i64::from(cfg.interval_hours).saturating_mul(3_600_000)
+}
+
+/// GET /api/v1/patch/config — auto-patch schedule state.
+#[utoipa::path(
+    get,
+    path = "/api/v1/patch/config",
+    tag = "patch",
+    responses((status = 200, description = "auto-patch schedule config")),
+)]
+async fn patch_config_get(State(st): State<ApiState>) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let cfg = read_patch_config(&conn);
+    drop(conn);
+    Json(cfg).into_response()
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct PatchConfigReq {
+    pub enabled: Option<bool>,
+    pub interval_hours: Option<u32>,
+}
+
+/// PUT /api/v1/patch/config — admin: update enabled / interval.
+#[utoipa::path(
+    put,
+    path = "/api/v1/patch/config",
+    tag = "patch",
+    request_body = PatchConfigReq,
+    responses((status = 200, description = "updated config"), (status = 403, description = "admin role required")),
+)]
+async fn patch_config_put(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Json(req): Json<PatchConfigReq>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let mut cfg = read_patch_config(&conn);
+    if let Some(e) = req.enabled {
+        cfg.enabled = e;
+    }
+    if let Some(h) = req.interval_hours {
+        cfg.interval_hours = h.clamp(1, 720);
+    }
+    if let Err(e) = write_patch_config(&conn, &cfg) {
+        warn!("patch config write failed: {e}");
+        return db_err();
+    }
+    let out = cfg.clone();
+    drop(conn);
+    Json(out).into_response()
+}
+
+#[derive(Serialize)]
+struct PatchRunRow {
+    request_id: String,
+    agent_id: String,
+    hostname: String,
+    status: String,
+    requested_ms: i64,
+    finished_ms: i64,
+    exit_code: Option<i64>,
+    upgraded: Option<i64>,
+    newly_installed: Option<i64>,
+    removed: Option<i64>,
+    not_upgraded: Option<i64>,
+    reboot_required: bool,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct PatchRunsQuery {
+    pub limit: Option<i64>,
+    pub agent: Option<String>,
+}
+
+/// GET /api/v1/patch/runs — auto-patch execution history, newest first.
+#[utoipa::path(
+    get,
+    path = "/api/v1/patch/runs",
+    tag = "patch",
+    params(PatchRunsQuery),
+    responses((status = 200, description = "patch run history")),
+)]
+async fn patch_runs(
+    State(st): State<ApiState>,
+    Query(q): Query<PatchRunsQuery>,
+) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let mut sql = String::from(
+        "SELECT p.request_id, p.agent_id, COALESCE(a.hostname, p.agent_id), p.status,
+                p.requested_ms, p.finished_ms, p.exit_code, p.upgraded, p.newly_installed,
+                p.removed, p.not_upgraded, p.reboot_required
+         FROM patch_runs p LEFT JOIN agents a ON a.agent_id = p.agent_id",
+    );
+    if q.agent.is_some() {
+        sql.push_str(" WHERE p.agent_id = ?1");
+    }
+    sql.push_str(&format!(" ORDER BY p.requested_ms DESC LIMIT {limit}"));
+    let row_map = |r: &rusqlite::Row| -> rusqlite::Result<PatchRunRow> {
+        Ok(PatchRunRow {
+            request_id: r.get(0)?,
+            agent_id: r.get(1)?,
+            hostname: r.get(2)?,
+            status: r.get(3)?,
+            requested_ms: r.get(4)?,
+            finished_ms: r.get(5)?,
+            exit_code: r.get(6)?,
+            upgraded: r.get(7)?,
+            newly_installed: r.get(8)?,
+            removed: r.get(9)?,
+            not_upgraded: r.get(10)?,
+            reboot_required: r.get::<_, i64>(11)? != 0,
+        })
+    };
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("patch_runs query failed: {e}");
+            return db_err();
+        }
+    };
+    let rows: Vec<PatchRunRow> = if let Some(agent) = &q.agent {
+        stmt.query_map(rusqlite::params![agent], row_map)
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    } else {
+        stmt.query_map([], row_map)
+            .map(|rows| rows.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    };
+    drop(stmt);
+    drop(conn);
+    Json(rows).into_response()
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct PatchRunReq {
+    pub agent_id: String,
+}
+
+/// POST /api/v1/patch/run — admin: on-demand apt upgrade on one agent.
+/// Mirrors the active-response dispatch: audit row first, then deliver to
+/// the live session ('no_agent' when the agent is offline).
+#[utoipa::path(
+    post,
+    path = "/api/v1/patch/run",
+    tag = "patch",
+    request_body = PatchRunReq,
+    responses((status = 200, description = "dispatched"), (status = 503, description = "agent offline")),
+)]
+async fn patch_run(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Json(req): Json<PatchRunReq>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    if req.agent_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "agent_id required"})),
+        )
+            .into_response();
+    }
+    let request_id = Uuid::new_v4().to_string();
+    let now = sentinel_common::now_ms().max(0) as i64;
+    {
+        let conn = match st.db.lock() {
+            Ok(c) => c,
+            Err(_) => return db_err(),
+        };
+        if let Err(e) = conn.execute(
+            "INSERT INTO patch_runs(request_id, agent_id, status, requested_ms)
+             VALUES (?1, ?2, 'requested', ?3)",
+            rusqlite::params![request_id, req.agent_id, now],
+        ) {
+            warn!("patch_runs insert failed: {e}");
+            return db_err();
+        }
+    }
+    let delivered = st.agent_port.send_command(
+        &req.agent_id,
+        sentinel_common::ServerMsg::Command {
+            name: "apt_upgrade".into(),
+            args: serde_json::json!({"request_id": request_id}),
+        },
+    );
+    if !delivered {
+        if let Ok(c) = st.db.lock() {
+            let _ = c.execute(
+                "UPDATE patch_runs SET status = 'no_agent', finished_ms = ?2 WHERE request_id = ?1",
+                rusqlite::params![request_id, now],
+            );
+        }
+        warn!(agent = %req.agent_id, "auto-patch not delivered (agent offline?)");
+    }
+    let status = if delivered { "requested" } else { "no_agent" };
+    (
+        if delivered {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(serde_json::json!({
+            "request_id": request_id, "status": status, "delivered": delivered
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct VulnStatRow {
+    day_ms: i64,
+    agent_id: String,
+    hostname: String,
+    hits: i64,
+    critical: i64,
+    high: i64,
+    medium: i64,
+    low: i64,
+    kev: i64,
+}
+
+#[derive(Serialize)]
+struct VulnStatsResp {
+    days: i64,
+    rows: Vec<VulnStatRow>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct VulnStatsQuery {
+    pub days: Option<i64>,
+}
+
+/// GET /api/v1/stats/vulns — daily per-agent vulnerability snapshot series
+/// for the dashboard chart (debsecan match counts + KEV flags, written by
+/// the daily timer and by every completed patch run).
+#[utoipa::path(
+    get,
+    path = "/api/v1/stats/vulns",
+    tag = "system",
+    params(VulnStatsQuery),
+    responses((status = 200, description = "vuln stats series")),
+)]
+async fn stats_vulns(
+    State(st): State<ApiState>,
+    Query(q): Query<VulnStatsQuery>,
+) -> axum::response::Response {
+    let days = q.days.unwrap_or(30).clamp(1, 365);
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let cutoff = sentinel_common::now_ms().max(0) as i64 - days * 86_400_000;
+    let rows: Vec<VulnStatRow> = conn
+        .prepare(
+            "SELECT v.day_ms, v.agent_id, COALESCE(a.hostname, v.agent_id),
+                    v.hits, v.critical, v.high, v.medium, v.low, v.kev
+             FROM vuln_stats v LEFT JOIN agents a ON a.agent_id = v.agent_id
+             WHERE v.day_ms >= ?1 ORDER BY v.day_ms ASC",
+        )
+        .and_then(|mut s| {
+            s.query_map(rusqlite::params![cutoff], |r| {
+                Ok(VulnStatRow {
+                    day_ms: r.get(0)?,
+                    agent_id: r.get(1)?,
+                    hostname: r.get(2)?,
+                    hits: r.get(3)?,
+                    critical: r.get(4)?,
+                    high: r.get(5)?,
+                    medium: r.get(6)?,
+                    low: r.get(7)?,
+                    kev: r.get(8)?,
+                })
+            })
+            .map(|rows| rows.filter_map(Result::ok).collect())
+        })
+        .unwrap_or_default();
+    drop(conn);
+    Json(VulnStatsResp { days, rows }).into_response()
 }
 
 /// M4 (§4.8): the active-response audit trail, newest first.
@@ -2331,6 +2691,7 @@ async fn docs_html() -> axum::response::Response {
  (name = "sca", description = "security configuration assessment fleet view"),
  (name = "malware", description = "YARA/ClamAV scan results"),
  (name = "active_response", description = "push scripts to live agents + execution log"),
+ (name = "patch", description = "scheduled apt auto-patch: config, run history, on-demand trigger"),
  (name = "enrollment", description = "agent enrollment and enrollment keys"),
  (name = "auth", description = "session login/logout/me"),
  (name = "rules", description = "loaded decoder/rule sets"),
@@ -2348,6 +2709,7 @@ async fn docs_html() -> axum::response::Response {
  enroll, enrollment_keys_list, enrollment_key_create, enrollment_key_revoke,
  auth_login, auth_logout, auth_me, auth_password,
  users_list, users_create, users_delete, users_set_password,
+ patch_config_get, patch_config_put, patch_runs, patch_run, stats_vulns,
  openapi_json, docs_html
  ),
  components(schemas(
@@ -2359,7 +2721,10 @@ async fn docs_html() -> axum::response::Response {
  NewKeyReq,
  UserCreateReq,
  UserPasswordReq,
- OwnPasswordReq
+ OwnPasswordReq,
+ PatchConfig,
+ PatchConfigReq,
+ PatchRunReq
  ))
 )]
 pub struct ApiDoc;
@@ -2389,6 +2754,10 @@ mod openapi_tests {
             "/api/v1/users/{username}",
             "/api/v1/users/{username}/password",
             "/api/v1/stats",
+            "/api/v1/patch/config",
+            "/api/v1/patch/runs",
+            "/api/v1/patch/run",
+            "/api/v1/stats/vulns",
             "/api/v1/openapi.json",
             "/api/v1/docs",
         ] {

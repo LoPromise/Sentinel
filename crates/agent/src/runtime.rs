@@ -431,6 +431,36 @@ async fn session(
                     Err(e) => warn!("bad ar command payload: {e}"),
                 }
             }
+            // First-party auto-patch command (post-M10): fixed argv
+            // `apt-get update` + `apt-get -y upgrade`, no shell, no allowlist
+            // (the program ships with Sentinel). The `[auto_patch]` config
+            // flag is the local kill switch; the schedule lives server-side.
+            Ok(ServerMsg::Command { name, args }) if name == "apt_upgrade" => {
+                if !cfg.auto_patch {
+                    info!("apt_upgrade command ignored (auto_patch disabled in agent.toml)");
+                } else {
+                    let request_id = args
+                        .get("request_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    info!(request_id = %request_id, "auto-patch requested");
+                    let tx = ar_tx.clone();
+                    let agent_id = cfg.agent_id.clone();
+                    tokio::spawn(async move {
+                        let rep = crate::patch::run_auto_patch(request_id).await;
+                        let ev = Event {
+                            agent_id,
+                            kind: "patch".to_string(),
+                            ts_ms: now_ms(),
+                            payload: serde_json::to_value(rep).unwrap_or_default(),
+                        };
+                        if tx.send(ev).await.is_err() {
+                            warn!("patch report lost: session gone");
+                        }
+                    });
+                }
+            }
             Ok(ServerMsg::Command { name, .. }) => {
                 info!("command '{name}' received (unknown; ignoring)")
             }

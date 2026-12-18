@@ -10,7 +10,8 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::Connection;
 use sentinel_common::{
-    ActiveResponseAudit, AgentMsg, Event, ScaPolicy, ScaReport, ServerMsg, PROTOCOL_VERSION,
+    ActiveResponseAudit, AgentMsg, Event, PatchReport, ScaPolicy, ScaReport, ServerMsg,
+    PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -427,6 +428,176 @@ impl AgentPort {
         }
     }
 
+    /// Auto-patch (post-M10): complete the `patch_runs` row, alert on a
+    /// failed run, and re-snapshot the agent's vulnerability counts so the
+    /// dashboard chart drops immediately after the upgrade.
+    fn ingest_patch(&self, agent_id: &str, ev: &Event) {
+        let Ok(rep) = serde_json::from_value::<PatchReport>(ev.payload.clone()) else {
+            warn!(agent = %agent_id, "malformed patch report dropped");
+            return;
+        };
+        info!(
+            agent = %agent_id, request_id = %rep.request_id, status = %rep.status,
+            upgraded = rep.upgraded.unwrap_or(0), "auto-patch report"
+        );
+        if let Err(e) = self.db_tx.try_send(DbWrite::PatchComplete {
+            request_id: rep.request_id.clone(),
+            status: rep.status.clone(),
+            exit_code: rep.exit_code.map(i64::from),
+            upgraded: rep.upgraded.map(i64::from),
+            newly_installed: rep.newly_installed.map(i64::from),
+            removed: rep.removed.map(i64::from),
+            not_upgraded: rep.not_upgraded.map(i64::from),
+            reboot_required: rep.reboot_required,
+            output_tail: rep.output_tail.clone(),
+            finished_ms: sentinel_common::now_ms().max(0) as i64,
+        }) {
+            warn!("patch report channel saturated: {e}");
+        }
+        // Surface the latest report state on the schedule config (the UI
+        // reads it back via GET /patch/config).
+        if let Ok(g) = self.db.lock() {
+            let mut cfg = crate::api::read_patch_config(&g);
+            cfg.last_status = rep.status.clone();
+            cfg.last_done_ms = sentinel_common::now_ms().max(0) as i64;
+            if let Err(e) = crate::api::write_patch_config(&g, &cfg) {
+                warn!("patch config stamp failed: {e}");
+            }
+        }
+        if rep.status != "ok" {
+            // Reserved rule id 9002: auto-patch run failure (no rules.toml
+            // entry — synthesized like the 9001 rejection above).
+            let alert = AlertIn {
+                agent_id: agent_id.to_string(),
+                rule_id: 9002,
+                level: 6,
+                group: "active_response".into(),
+                description: format!(
+                    "auto-patch run {} failed ({}): exit {}",
+                    rep.request_id,
+                    rep.status,
+                    rep.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".into())
+                ),
+                mitre: "[]".into(),
+                dedup_key: format!("patch_failed:{}", rep.request_id),
+                payload: serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into()),
+                ts_ms: sentinel_common::now_ms().max(0) as i64,
+                window_ms: 3_600_000,
+            };
+            self.broadcast_alerts(&[alert.clone()]);
+            if let Err(e) = self.db_tx.try_send(DbWrite::Alerts {
+                alerts: vec![alert],
+            }) {
+                warn!("alert channel saturated or closed: {e}");
+            }
+        }
+        // Re-snapshot so the vuln chart reflects the post-upgrade state
+        // without waiting for the daily timer (inventory may lag one cycle;
+        // the timer catches any drift the next day).
+        self.snapshot_vulns(agent_id);
+    }
+
+    /// Per-agent vulnerability snapshot for the stats chart: latest
+    /// inventory -> debsecan match -> severity/KEV counts upserted into
+    /// `vuln_stats` under today's UTC day bucket. No-op when feeds or an
+    /// inventory are missing (the daily timer retries).
+    fn snapshot_vulns(&self, agent_id: &str) {
+        let guard = match self.db.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                warn!("db lock poisoned (vuln snapshot): {e}");
+                return;
+            }
+        };
+        let conn = &guard;
+        let suites_json: Option<String> = conn
+            .query_row(
+                "SELECT value FROM feed_meta WHERE key = 'suites'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let suite_refs: Vec<String> = suites_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        if suite_refs.is_empty() {
+            return; // feeds not loaded yet
+        }
+        let inv = match db::latest_inventory_with_ts(conn, agent_id) {
+            Ok(Some(v)) => v,
+            _ => return,
+        };
+        let packages = crate::api::payload_packages(&inv.1);
+        let refs: Vec<&str> = suite_refs.iter().map(String::as_str).collect();
+        let report = match crate::debsecan::match_debsecan(conn, &packages, &refs) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(agent = %agent_id, "vuln snapshot match_debsecan failed: {e}");
+                return;
+            }
+        };
+        let kev_ids: std::collections::HashSet<String> = conn
+            .prepare("SELECT cve_id FROM kev_cve")
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(0))
+                    .map(|rows| rows.filter_map(Result::ok).collect())
+            })
+            .unwrap_or_default();
+        let (mut crit, mut high, mut med, mut low, mut kev) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for h in &report.hits {
+            match h.urgency.as_str() {
+                "critical" => crit += 1,
+                "high" => high += 1,
+                "medium" => med += 1,
+                "low" => low += 1,
+                _ => {}
+            }
+            if kev_ids.contains(&h.cve) {
+                kev += 1;
+            }
+        }
+        let day_ms = today_ms();
+        if let Err(e) = conn.execute(
+            "INSERT INTO vuln_stats(day_ms, agent_id, hits, critical, high, medium, low, kev)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(day_ms, agent_id) DO UPDATE SET
+               hits = excluded.hits, critical = excluded.critical, high = excluded.high,
+               medium = excluded.medium, low = excluded.low, kev = excluded.kev",
+            rusqlite::params![
+                day_ms,
+                agent_id,
+                report.hits.len() as i64,
+                crit as i64,
+                high as i64,
+                med as i64,
+                low as i64,
+                kev as i64
+            ],
+        ) {
+            warn!(agent = %agent_id, "vuln_stats upsert failed: {e}");
+        }
+    }
+
+    /// Daily-timer entry point: snapshot every registered agent.
+    pub fn snapshot_vulns_all(&self) {
+        let agents = {
+            let guard = match self.db.lock() {
+                Ok(g) => g,
+                Err(e) => {
+                    warn!("db lock poisoned (vuln snapshot all): {e}");
+                    return;
+                }
+            };
+            db::list_agents(&guard).unwrap_or_default()
+        };
+        for a in &agents {
+            self.snapshot_vulns(&a.agent_id);
+        }
+    }
+
     fn push_events(&self, agent_id: String, events: Vec<Event>) {
         let now_ms = sentinel_common::now_ms().max(0) as u64;
 
@@ -436,6 +607,7 @@ impl AgentPort {
             match ev.kind.as_str() {
                 "sca" => self.ingest_sca(&agent_id, ev),
                 "active_response" => self.ingest_ar(&agent_id, ev),
+                "patch" => self.ingest_patch(&agent_id, ev),
                 _ => {}
             }
         }
@@ -814,4 +986,13 @@ fn cert_cn(der: &rustls::pki_types::CertificateDer<'_>) -> Result<String> {
         .and_then(|r| r.as_str().ok())
         .map(str::to_string);
     cn.context("certificate has no common name")
+}
+
+/// Today's UTC day bucket (millis at 00:00 UTC) — the `vuln_stats` day key.
+fn today_ms() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    now.div_euclid(86_400_000) * 86_400_000
 }

@@ -166,6 +166,39 @@ pub struct ArCommand {
     pub alert_id: Option<i64>,
 }
 
+/// Result payload of the first-party `apt_upgrade` command (auto-patch,
+/// post-M10): the agent runs `apt-get update` + `apt-get -y upgrade`
+/// (fixed argv, no shell — same trust model as active response, but the
+/// program is one Sentinel ships with, not an admin-authored script) and
+/// reports back as an Event with kind "patch". The server correlates by
+/// `request_id` against its `patch_runs` row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchReport {
+    pub request_id: String,
+    /// "ok" | "update_failed" | "upgrade_failed"
+    pub status: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// From apt's summary line ("N upgraded, M newly installed, ...").
+    #[serde(default)]
+    pub upgraded: Option<u32>,
+    #[serde(default)]
+    pub newly_installed: Option<u32>,
+    #[serde(default)]
+    pub removed: Option<u32>,
+    #[serde(default)]
+    pub not_upgraded: Option<u32>,
+    /// /var/run/reboot-required existed after the run.
+    #[serde(default)]
+    pub reboot_required: bool,
+    /// Last ~4 KiB of apt output (audit trail, not full logs).
+    #[serde(default)]
+    pub output_tail: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
 /// Agent -> server audit record (Event.payload of kind "active_response").
 /// Also appended verbatim as NDJSON to the agent-local audit log (§4.8
 /// requires the audit trail on BOTH sides).

@@ -542,26 +542,44 @@ async function pageVulns(view) {
       pageVulns(view);
     };
   };
-  view.innerHTML = hdr(null) + "<p class='dim'>matching fleet inventory against debsecan feeds…</p>";
+
+  /* --- state at a glance: vuln chart + auto-patch panel (never fatal) --- */
+  let glance = "<p class='dim'>loading state…</p>";
+  try {
+    const [vs, pcfg, runs, agents] = await Promise.all([
+      api("/api/v1/stats/vulns?days=30").catch(() => null),
+      api("/api/v1/patch/config").catch(() => null),
+      api("/api/v1/patch/runs?limit=20").catch(() => []),
+      api("/api/v1/agents").catch(() => []),
+    ]);
+    glance = vulnGlance(vs, pcfg, runs, agents);
+  } catch (e) {
+    glance = "<p class='err'>" + esc(e.message) + "</p>";
+  }
+  view.innerHTML = hdr(null) + glance;
   wire();
+  wirePatch();
+
+  /* --- fleet CVE table (appended below the glance section) --- */
   let data;
   try {
     data = await api("/api/v1/cves/fleet_hits");
   } catch (e) {
-    view.innerHTML = hdr(null) + "<div class='empty'>" + esc(e.message) + "</div>";
+    view.innerHTML += "<div class='empty'>" + esc(e.message) + "</div>";
     wire();
     return;
   }
   const noInv = data.agents_no_inventory ?? [];
   if (!Array.isArray(data.cves) || !data.cves.length) {
-    view.innerHTML = hdr(null) + "<div class='empty'>No CVE hits across the fleet." +
+    view.innerHTML += "<h2>Fleet CVE hits</h2><div class='empty'>No CVE hits across the fleet." +
       (noInv.length ? " (no inventory: " + esc(noInv.join(", ")) + ")" : "") + "</div>";
     wire();
     return;
   }
   const rows = data.cves.map((c, i) => ({ c, i }));
-  view.innerHTML =
-    hdr("(" + data.cves.length + " CVEs, suites: " + esc(data.suites.join(", ")) + ")") +
+  view.innerHTML +=
+    "<h2>Fleet CVE hits <span class='dim' style='font-size:13px'>(" + data.cves.length +
+    " CVEs, suites: " + esc(data.suites.join(", ")) + ")</span></h2>" +
     (data.agents_no_inventory.length
       ? "<p class='warn'>agents without inventory: " + esc(data.agents_no_inventory.join(", ")) + "</p>" : "") +
     sortableTable("vulns", [
@@ -596,6 +614,154 @@ async function pageVulns(view) {
   wire();
   mountTable("vulns");
 }
+
+/* ------------------------------------------------- vuln glance + patch UI */
+
+function patchStatusBadge(s) {
+  if (s === "ok") return "<span class='badge p-ok'>ok</span>";
+  if (s === "update_failed" || s === "upgrade_failed") return "<span class='badge p-bad'>" + esc(s) + "</span>";
+  if (s === "no_agent") return "<span class='badge p-off'>no_agent</span>";
+  if (s === "requested") return "<span class='badge p-wait'>requested</span>";
+  return "<span class='dim'>never</span>";
+}
+
+function vulnChart(byDay, days) {
+  const W = 900, H = 220, PL = 46, PR = 12, PT = 12, PB = 26;
+  const max = Math.max(1, ...days.map((k) => byDay[k].hits));
+  const top = Math.max(10, Math.ceil((max * 1.05) / 10) * 10);
+  const x = (i) => PL + (days.length === 1 ? (W - PL - PR) / 2 : i * (W - PL - PR) / (days.length - 1));
+  const y = (v) => PT + (H - PT - PB) * (1 - v / top);
+  const line = (key) => days.map((k, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(byDay[k][key]).toFixed(1)).join(" ");
+  const area = line("hits") +
+    " L " + x(days.length - 1).toFixed(1) + " " + y(0).toFixed(1) +
+    " L " + x(0).toFixed(1) + " " + y(0).toFixed(1) + " Z";
+  const grid = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+    const v = Math.round(top * f);
+    return "<line x1='" + PL + "' y1='" + y(v).toFixed(1) + "' x2='" + (W - PR) + "' y2='" + y(v).toFixed(1) + "' class='grid'/>" +
+      "<text x='" + (PL - 6) + "' y='" + (y(v) + 4).toFixed(1) + "' class='ylab' text-anchor='end'>" + v + "</text>";
+  }).join("");
+  const fmtD = (ms) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const xlab = "<text x='" + PL + "' y='" + (H - 8) + "' class='ylab'>" + fmtD(days[0]) + "</text>" +
+    "<text x='" + (W - PR) + "' y='" + (H - 8) + "' class='ylab' text-anchor='end'>" + fmtD(days[days.length - 1]) + "</text>";
+  const series = [
+    ["hits", "#c9d1d9", "total"],
+    ["critical", "#ff7b72", "critical"],
+    ["high", "#d29922", "high"],
+    ["medium", "#58a6ff", "medium"],
+    ["low", "#3fb950", "low"],
+  ];
+  const lines = series.map(([k, c]) =>
+    "<path d='" + line(k) + "' fill='none' stroke='" + c + "' stroke-width='1.6'/>").join("");
+  const legend = series.map(([k, c, lbl]) =>
+    "<span class='leg'><span class='legdot' style='background:" + c + "'></span>" + lbl + "</span>").join(" ");
+  return "<div class='chartwrap'><svg viewBox='0 0 " + W + " " + H + "' class='chart' role='img'>" +
+    grid +
+    "<path d='" + area + "' fill='rgba(201,209,217,0.08)'/>" +
+    lines + xlab + "</svg><div class='legend'>" + legend + "</div></div>";
+}
+
+function vulnGlance(vs, pcfg, runs, agents) {
+  let html = "<h2>State at a glance</h2>";
+  // 1) daily fleet vulnerability snapshot chart
+  if (vs && vs.rows && vs.rows.length) {
+    const byDay = {};
+    for (const r of vs.rows) {
+      const d = byDay[r.day_ms] || (byDay[r.day_ms] = { hits: 0, critical: 0, high: 0, medium: 0, low: 0, kev: 0 });
+      d.hits += r.hits; d.critical += r.critical; d.high += r.high;
+      d.medium += r.medium; d.low += r.low; d.kev += r.kev;
+    }
+    const days = Object.keys(byDay).map(Number).sort((a, b) => a - b);
+    const last = byDay[days[days.length - 1]];
+    html += "<div class='cards'>" +
+      card(last.hits, "vulnerable packages (fleet)") +
+      card(last.critical, "critical") +
+      card(last.high, "high") +
+      card(last.medium, "medium") +
+      card(last.low, "low") +
+      card(last.kev, "KEV hits") +
+      "</div>" + vulnChart(byDay, days) +
+      "<p class='dim'>daily fleet snapshots (debsecan match counts), last " + vs.days + " days" +
+      (days.length < 2 ? " — one snapshot so far" : "") + "</p>";
+  } else {
+    html += "<div class='empty'>No vulnerability snapshots yet — the daily snapshot timer " +
+      "writes the first one within 5 minutes of server start.</div>";
+  }
+  // 2) auto-patch schedule + run history
+  html += "<h2>Auto-patch (apt upgrade)</h2>";
+  if (!pcfg) {
+    html += "<p class='err'>could not load the auto-patch config</p>";
+  } else {
+    const can = isAdmin();
+    html += "<div class='filters'>" +
+      (can
+        ? "<label><input type='checkbox' id='ap-enabled'" + (pcfg.enabled ? " checked" : "") + "> enabled</label>" +
+          "<label>interval (h) <input id='ap-hours' type='number' min='1' max='720' value='" + pcfg.interval_hours + "' size='5'></label>" +
+          "<button id='ap-save' class='primary'>Save schedule</button>"
+        : "<span class='dim' style='align-self:center'>schedule: " + (pcfg.enabled ? "enabled" : "disabled") +
+          ", every " + pcfg.interval_hours + " h</span>") +
+      (can && agents.length
+        ? "<label>run now on <select id='ap-agent'>" +
+          agents.map((a) => "<option value='" + esc(a.agent_id) + "'>" + esc(a.hostname || a.agent_id.slice(0, 13)) + "…</option>").join("") +
+          "</select></label><button id='ap-run'>Run now</button>"
+        : "") +
+      "</div>" +
+      "<p class='dim'>last dispatched: " + esc(fmtTime(pcfg.last_run_ms)) + " — last report: " +
+      patchStatusBadge(pcfg.last_status) + (pcfg.last_done_ms ? " " + ago(pcfg.last_done_ms) : "") +
+      ". The server pushes <code>apt-get update &amp;&amp; apt-get -y upgrade</code> (fixed argv, no shell) " +
+      "to every agent; agents carry their own kill switch (<code>auto_patch</code> in agent.toml).</p>";
+  }
+  html += "<h3>Run history</h3>" +
+    (runs && runs.length
+      ? "<table><tr><th>requested</th><th>agent</th><th>status</th><th>exit</th><th>upgraded</th>" +
+        "<th>newly installed</th><th>removed</th><th>not upgraded</th><th>reboot</th><th>took</th></tr>" +
+        runs.map((r) => {
+          const took = r.finished_ms && r.requested_ms ? Math.round((r.finished_ms - r.requested_ms) / 1000) + " s" : "—";
+          return "<tr><td class='mono'>" + esc(fmtTime(r.requested_ms)) + "</td>" +
+            "<td>" + esc(r.hostname) + "</td>" +
+            "<td>" + patchStatusBadge(r.status) + "</td>" +
+            "<td>" + (r.exit_code == null ? "—" : r.exit_code) + "</td>" +
+            "<td>" + (r.upgraded == null ? "—" : r.upgraded) + "</td>" +
+            "<td>" + (r.newly_installed == null ? "—" : r.newly_installed) + "</td>" +
+            "<td>" + (r.removed == null ? "—" : r.removed) + "</td>" +
+            "<td>" + (r.not_upgraded == null ? "—" : r.not_upgraded) + "</td>" +
+            "<td>" + (r.reboot_required ? "<span class='badge p-bad'>⚠ reboot</span>" : "—") + "</td>" +
+            "<td class='dim'>" + took + "</td></tr>";
+        }).join("") + "</table>"
+      : "<div class='empty'>no patch runs yet</div>");
+  return html;
+}
+
+function wirePatch() {
+  const sv = $("#ap-save");
+  if (sv) sv.onclick = async () => {
+    const h = parseInt($("#ap-hours").value, 10);
+    if (!h || h < 1 || h > 720) return alert("interval must be 1..=720 hours");
+    try {
+      await api("/api/v1/patch/config", {
+        method: "PUT",
+        body: { enabled: $("#ap-enabled").checked, interval_hours: h },
+      });
+      loadView();
+    } catch (e) { alert(e.message); }
+  };
+  const rb = $("#ap-run");
+  if (rb) rb.onclick = async () => {
+    const agent = $("#ap-agent").value;
+    if (!agent) return alert("pick an agent");
+    rb.disabled = true;
+    try {
+      const res = await api("/api/v1/patch/run", { method: "POST", body: { agent_id: agent } });
+      alert("request " + res.request_id.slice(0, 8) + "… → " + res.status);
+      loadView();
+    } catch (e) {
+      let m = e.message;
+      try { m = "status: " + JSON.parse(m).status; } catch {}
+      alert(m);
+      loadView();
+    }
+  };
+}
+
 window.toggleVuln = (i) => {
   const row = $("#vuln-detail-" + i);
   const arrow = $("#vuln-arrow-" + i);

@@ -118,3 +118,14 @@ pre.json { background: var(--bg); border: 1px solid var(--border); border-radius
 .empty { color: var(--dim); padding: 14px; font-style: italic; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+/* ------------------------------------------- vuln glance chart + patch UI */
+.chartwrap { margin: 10px 0 4px; }
+.chart { width: 100%; max-width: 920px; height: auto; display: block; }
+.chart .grid { stroke: #21262d; stroke-width: 1; }
+.chart .ylab { fill: var(--dim); font-size: 10px; font-family: monospace; }
+.legend { display: flex; gap: 14px; margin-top: 4px; font-size: 12px; color: var(--dim); }
+.legdot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; }
+.badge.p-ok   { background: #0d2117; color: var(--green); border-color: #1c4a30; }
+.badge.p-bad  { background: #3d1114; color: #ff7b72; border-color: #7d2a30; }
+.badge.p-wait { background: #0d2137; color: var(--blue); border-color: #1c4a7a; }
+.badge.p-off  { background: #21262d; color: var(--dim); }
