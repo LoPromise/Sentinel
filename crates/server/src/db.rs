@@ -78,6 +78,15 @@ CREATE TABLE IF NOT EXISTS nvd_cve (
     modified_ms  INTEGER NOT NULL DEFAULT 0,
     description  TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS kev_cve (
+    cve_id      TEXT PRIMARY KEY,
+    vendor      TEXT NOT NULL DEFAULT '',
+    product     TEXT NOT NULL DEFAULT '',
+    name        TEXT NOT NULL DEFAULT '',
+    added_ms    INTEGER NOT NULL DEFAULT 0,
+    ransomware  INTEGER NOT NULL DEFAULT 0,
+    description TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS debsecan_vulns (
     suite            TEXT NOT NULL,
     pkg              TEXT NOT NULL,

@@ -278,30 +278,47 @@ mod tests {
                 return;
             }
         };
-        {
-            use tokio::io::AsyncWriteExt;
-            if let Some(mut si) = emit.stdin.take() {
-                let _ = si.write_all(marker.as_bytes()).await;
-                let _ = si.shutdown().await;
-            }
-        }
-
+        // Emit journal entries tagged with the marker, re-emitting every
+        // 500 ms: journalctl's follow window opens tens of ms after spawn
+        // and `-n 0` starts at "now", so a marker written before the window
+        // opens is missed — the re-emit loop makes the race irrelevant.
+        use tokio::io::AsyncWriteExt;
+        let mut si = emit.stdin.take();
         let found = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                let Some(s) = si.as_mut() else {
+                    break false;
+                };
+                // Newline matters: systemd-cat is line-oriented and
+                // buffers partial lines until EOF — without it nothing
+                // reaches the journal until stdin closes.
+                if s.write_all(marker.as_bytes()).await.is_err()
+                    || s.write_all(b"\n").await.is_err()
+                {
+                    break false; // journal refused the write
+                }
+                match tokio::time::timeout(Duration::from_millis(500), lines.next_line()).await {
+                    Ok(Ok(Some(line))) => {
                         if let Ok(entry) = serde_json::from_str::<Value>(&line) {
                             if syslog_line(&entry).is_some_and(|l| l.contains(&marker)) {
                                 break true;
                             }
                         }
                     }
-                    _ => break false,
+                    Ok(Ok(None)) => break false, // stream ended
+                    Ok(Err(_)) => break false,
+                    Err(_) => {} // 500 ms elapsed: re-emit
                 }
             }
         })
         .await
         .unwrap_or(false);
+
+        // Close the emit pipe so systemd-cat exits (the failure path waits
+        // on it to tell "journal not writable" from a real bug).
+        if let Some(s) = si.as_mut() {
+            let _ = s.shutdown().await;
+        }
 
         child.start_kill().ok();
         let _ = child.wait().await;
@@ -372,33 +389,51 @@ mod tests {
                 return;
             }
         };
-        {
-            use tokio::io::AsyncWriteExt;
-            if let Some(mut si) = emit.stdin.take() {
-                let _ = si.write_all(marker.as_bytes()).await;
-                let _ = si.shutdown().await;
-            }
-        }
-
+        // Emit journal entries tagged with the marker, re-emitting every
+        // 500 ms: journalctl's follow window opens tens of ms after spawn
+        // and `-n 0` starts at "now", so a marker written before the window
+        // opens is missed — the re-emit loop makes the race irrelevant.
+        use tokio::io::AsyncWriteExt;
+        let mut si = emit.stdin.take();
         let found = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                let Some(ev) = rx.recv().await else {
-                    break false; // channel closed
+                let Some(s) = si.as_mut() else {
+                    break false;
                 };
-                if ev.payload["line"]
-                    .as_str()
-                    .is_some_and(|l| l.contains(&marker))
+                // Newline matters: systemd-cat is line-oriented and
+                // buffers partial lines until EOF — without it nothing
+                // reaches the journal until stdin closes.
+                if s.write_all(marker.as_bytes()).await.is_err()
+                    || s.write_all(b"\n").await.is_err()
                 {
-                    assert_eq!(ev.kind, "log");
-                    assert_eq!(ev.agent_id, "test-agent");
-                    assert_eq!(ev.payload["path"].as_str(), Some("journald"));
-                    assert!(ev.ts_ms > 0);
-                    break true;
+                    break false; // journal refused the write
+                }
+                match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+                    Ok(Some(ev)) => {
+                        if ev.payload["line"]
+                            .as_str()
+                            .is_some_and(|l| l.contains(&marker))
+                        {
+                            assert_eq!(ev.kind, "log");
+                            assert_eq!(ev.agent_id, "test-agent");
+                            assert_eq!(ev.payload["path"].as_str(), Some("journald"));
+                            assert!(ev.ts_ms > 0);
+                            break true;
+                        }
+                    }
+                    Ok(None) => break false, // channel closed
+                    Err(_) => {}             // 500 ms elapsed: re-emit
                 }
             }
         })
         .await
         .unwrap_or(false);
+
+        // Close the emit pipe so systemd-cat exits (the failure path waits
+        // on it to tell "journal not writable" from a real bug).
+        if let Some(s) = si.as_mut() {
+            let _ = s.shutdown().await;
+        }
 
         handle.abort(); // kills the journalctl child (kill_on_drop)
         let _ = std::fs::remove_dir_all(&dir);

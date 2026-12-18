@@ -13,6 +13,7 @@ mod config;
 mod db;
 mod debsecan;
 mod dpkgver;
+mod kev;
 mod notify;
 mod nvd;
 mod rules;
@@ -159,6 +160,33 @@ enum Cmd {
         /// Override the debsecan feed URL (default: tracker/debsecan/release/1/<suite>)
         #[arg(long)]
         debsecan_url: Option<String>,
+        /// Offline: read the CISA KEV catalog (plain JSON) from this file
+        #[arg(long)]
+        kev_file: Option<PathBuf>,
+        /// Skip the CISA KEV catalog (exploited-in-the-wild flags)
+        #[arg(long)]
+        no_kev: bool,
+    },
+    /// One-off NVD per-year backfill: fetch nvdcve-2.0-<year>.json.gz for
+    /// every year (default 2002..this year) and merge into nvd_cve. The
+    /// periodic refresh only pulls the *modified* feed (recently changed
+    /// CVEs), so historical CVEs would otherwise never gain CVSS scores.
+    /// Years already backfilled are skipped (recorded in feed_meta as
+    /// nvd_backfill_<year>); --force refetches them.
+    BackfillNvd {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// First year to fetch (default 2002)
+        #[arg(long, default_value_t = 2002)]
+        since: u32,
+        /// Last year to fetch (default: this year)
+        #[arg(long)]
+        until: Option<u32>,
+        /// Refetch years that are already backfilled
+        #[arg(long)]
+        force: bool,
     },
     /// Match installed packages against the stored debsecan feed; print CVE hits
     Cves {
@@ -228,22 +256,35 @@ async fn main() -> Result<()> {
             no_nvd,
             debsecan_file,
             debsecan_url,
+            kev_file,
+            no_kev,
         } => {
             let healthy = refresh_feeds(
                 config,
                 data_dir,
-                suites,
-                nvd_file,
-                nvd_url,
-                no_nvd,
-                debsecan_file,
-                debsecan_url,
+                FeedOpts {
+                    suites,
+                    nvd_file,
+                    nvd_url,
+                    no_nvd,
+                    debsecan_file,
+                    debsecan_url,
+                    kev_file,
+                    no_kev,
+                },
             )?;
             if !healthy {
                 std::process::exit(1);
             }
             Ok(())
         }
+        Cmd::BackfillNvd {
+            config,
+            data_dir,
+            since,
+            until,
+            force,
+        } => backfill_nvd(config, data_dir, since, until, force),
         Cmd::Cves {
             config,
             data_dir,
@@ -630,7 +671,7 @@ async fn run(
                 }
                 let (fcfg, fdir) = (feed_cfg_path.clone(), fdir.clone());
                 let res = tokio::task::spawn_blocking(move || {
-                    crate::refresh_feeds(fcfg, Some(fdir), vec![], None, None, false, None, None)
+                    crate::refresh_feeds(fcfg, Some(fdir), FeedOpts::default())
                 })
                 .await;
                 fguard.store(false, Ordering::SeqCst);
@@ -894,21 +935,30 @@ fn http_get_vec(url: &str, limit_mb: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Source overrides for one refresh run: CLI flags, timer/API defaults
+/// (all-None = live URLs, every feed on), or test fixtures (local files).
+#[derive(Debug, Default, Clone)]
+pub struct FeedOpts {
+    pub suites: Vec<String>,
+    pub nvd_file: Option<PathBuf>,
+    pub nvd_url: Option<String>,
+    pub no_nvd: bool,
+    pub kev_file: Option<PathBuf>,
+    pub no_kev: bool,
+    pub debsecan_file: Option<PathBuf>,
+    pub debsecan_url: Option<String>,
+}
+
 fn refresh_feeds(
     config: Option<PathBuf>,
     data_dir: Option<PathBuf>,
-    suites: Vec<String>,
-    nvd_file: Option<PathBuf>,
-    nvd_url: Option<String>,
-    no_nvd: bool,
-    debsecan_file: Option<PathBuf>,
-    debsecan_url: Option<String>,
+    opts: FeedOpts,
 ) -> Result<bool> {
     let cfg = load_config(config, data_dir, None, None)?;
     std::fs::create_dir_all(&cfg.data_dir)?;
     let mut conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
 
-    let suites = default_suites(suites);
+    let suites = default_suites(opts.suites);
 
     // --- Debian curated debsecan feed (the M2 matching source) ---
     // A fetch/parse failure never wipes the stored rows — they ARE the
@@ -919,7 +969,7 @@ fn refresh_feeds(
     let mut errors: Vec<String> = Vec::new();
     let mut debsecan_total = 0usize;
     for suite in &suites {
-        let fetched = fetch_debsecan(suite, &debsecan_file, &debsecan_url);
+        let fetched = fetch_debsecan(suite, &opts.debsecan_file, &opts.debsecan_url);
         match fetched {
             // Parsed, but a 0-row feed is never legitimate: a truncated
             // download or an error page. Keep the stored rows.
@@ -967,10 +1017,10 @@ fn refresh_feeds(
 
     // --- NVD CVE metadata (CVSS enrichment; secondary source) ---
     let mut nvd_stored = 0usize;
-    if no_nvd {
+    if opts.no_nvd {
         eprintln!("nvd: skipped (--no-nvd)");
     } else {
-        let parsed = fetch_nvd(&nvd_file, &nvd_url);
+        let parsed = fetch_nvd(&opts.nvd_file, &opts.nvd_url);
         match parsed {
             Ok(parsed) => match nvd::store_nvd(&mut conn, &parsed.rows) {
                 Ok(n) => {
@@ -988,10 +1038,41 @@ fn refresh_feeds(
         }
     }
 
+    // --- CISA KEV catalog (exploited-in-the-wild flags; small JSON) ---
+    // Same last-good contract as the others: a fetch/parse failure or a
+    // 0-entry catalog keeps the stored rows and is recorded in feed_meta.
+    let mut kev_stored = 0usize;
+    if opts.no_kev {
+        eprintln!("kev: skipped (--no-kev)");
+    } else {
+        match fetch_kev(&opts.kev_file) {
+            Ok(parsed) if parsed.entries.is_empty() => record_feed_error(
+                &mut conn,
+                "kev",
+                "parsed catalog carries 0 entries",
+                &mut errors,
+            ),
+            Ok(parsed) => match kev::store_kev(&mut conn, &parsed.entries) {
+                Ok(n) => {
+                    kev_stored = n;
+                    advisory::set_feed_meta(&conn, "kev_refreshed_ms", &now_ms().to_string())?;
+                    advisory::set_feed_meta(&conn, "kev_rows", &n.to_string())?;
+                    eprintln!(
+                        "kev: {n} known-exploited entries stored ({} rejected skipped)",
+                        parsed.rejected
+                    );
+                }
+                Err(e) => record_feed_error(&mut conn, "kev", &format!("{e:#}"), &mut errors),
+            },
+            Err(e) => record_feed_error(&mut conn, "kev", &format!("{e:#}"), &mut errors),
+        }
+    }
+
     println!(
-        "OK: feeds refreshed - {} debsecan vulnerabilities, {} nvd CVEs, suites: {}",
+        "OK: feeds refreshed - {} debsecan vulnerabilities, {} nvd CVEs, {} kev entries, suites: {}",
         debsecan_total,
         nvd_stored,
+        kev_stored,
         suites.join(", ")
     );
     if errors.is_empty() {
@@ -1078,6 +1159,142 @@ fn fetch_nvd(file: &Option<PathBuf>, url: &Option<String>) -> Result<nvd::NvdPar
     }
 }
 
+const KEV_URL: &str =
+    "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+
+/// Fetch + parse the CISA KEV catalog (file or URL); same record-don't-
+/// propagate contract as fetch_debsecan/fetch_nvd.
+fn fetch_kev(file: &Option<PathBuf>) -> Result<kev::KevParseResult> {
+    match file {
+        Some(p) => {
+            let bytes =
+                std::fs::read(p).with_context(|| format!("reading KEV file {}", p.display()))?;
+            kev::parse_kev_feed(bytes.as_slice())
+        }
+        None => {
+            eprintln!("downloading {KEV_URL} ...");
+            let bytes = http_get_vec(KEV_URL, 64)?;
+            kev::parse_kev_feed(std::io::Cursor::new(bytes))
+        }
+    }
+}
+
+/// Current UTC year without pulling in a date crate (365.25-day years are
+/// close enough for "which NVD year feed is the newest").
+fn current_year() -> u32 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    1970 + (secs / 31_556_952) as u32
+}
+
+/// One-off NVD per-year backfill (see Cmd::BackfillNvd). Per-year failures
+/// are recorded and skipped — one dead year never aborts the run. Years
+/// already backfilled (feed_meta nvd_backfill_<year>) are skipped unless
+/// force; --force refetches them.
+fn backfill_nvd(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    since: u32,
+    until: Option<u32>,
+    force: bool,
+) -> Result<()> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let mut conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
+    let until = until.unwrap_or_else(current_year);
+    if until < since {
+        bail!("--until {until} is before --since {since}");
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let mut stored_total = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    for year in since..=until {
+        let key = format!("nvd_backfill_{year}");
+        if !force && advisory::get_feed_meta(&conn, &key).is_some() {
+            skipped += 1;
+            continue;
+        }
+        let url = format!("https://nvd.nist.gov/feeds/json/cve/2.0/nvdcve-2.0-{year}.json.gz");
+        eprintln!("nvd backfill {year}: downloading {url} ...");
+        match http_get_vec(&url, 256) {
+            Err(e) => {
+                failed += 1;
+                record_feed_error(
+                    &mut conn,
+                    &format!("nvd[{year}]"),
+                    &format!("{e:#}"),
+                    &mut errors,
+                );
+            }
+            Ok(bytes) => {
+                let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::new(
+                    std::io::Cursor::new(bytes),
+                ));
+                let mut s = String::new();
+                if let Err(e) = std::io::Read::read_to_string(&mut gz, &mut s)
+                    .context("decompressing NVD year feed")
+                {
+                    failed += 1;
+                    record_feed_error(
+                        &mut conn,
+                        &format!("nvd[{year}]"),
+                        &format!("{e:#}"),
+                        &mut errors,
+                    );
+                    continue;
+                }
+                match nvd::parse_nvd_feed(std::io::Cursor::new(s)) {
+                    Ok(parsed) => match nvd::store_nvd(&mut conn, &parsed.rows) {
+                        Ok(n) => {
+                            stored_total += n;
+                            advisory::set_feed_meta(&conn, &key, &n.to_string())?;
+                            eprintln!("nvd backfill {year}: {n} CVEs stored");
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            record_feed_error(
+                                &mut conn,
+                                &format!("nvd[{year}]"),
+                                &format!("{e:#}"),
+                                &mut errors,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        failed += 1;
+                        record_feed_error(
+                            &mut conn,
+                            &format!("nvd[{year}]"),
+                            &format!("{e:#}"),
+                            &mut errors,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "OK: nvd backfill {since}..{until} - {stored_total} CVEs stored, \
+         {skipped} year(s) already backfilled, {failed} failed"
+    );
+    if errors.is_empty() {
+        let _ = advisory::delete_feed_meta(&mut conn, "feed_error");
+        let _ = advisory::delete_feed_meta(&mut conn, "feed_error_ms");
+        return Ok(());
+    }
+    eprintln!("---");
+    for e in &errors {
+        eprintln!("feed error: {e}");
+    }
+    if stored_total == 0 {
+        bail!("{failed} year(s) failed, nothing stored");
+    }
+    Ok(())
+}
+
 fn cves_cmd(
     config: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -1124,8 +1341,8 @@ fn cves_cmd(
 
     let rep = debsecan::match_debsecan(&conn, &packages, &suite_refs)?;
     println!(
-        "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {:<12} {}",
-        "CVE", "SOURCE", "BINARY", "INSTALLED", "FIXED", "URGENCY", "CVSS", "STATUS"
+        "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {:<12} {:<3} {}",
+        "CVE", "SOURCE", "BINARY", "INSTALLED", "FIXED", "URGENCY", "CVSS", "KEV", "STATUS"
     );
     for h in &rep.hits {
         let fixed = if h.fixed_version.is_empty() {
@@ -1139,8 +1356,16 @@ fn cves_cmd(
             _ => "-".to_string(),
         };
         println!(
-            "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {:<12} {}",
-            h.cve, h.source_pkg, h.binary_pkg, h.installed, fixed, h.urgency, cvss, h.status
+            "{:<16} {:<24} {:<24} {:<28} {:<30} {:<11} {:<12} {:<3} {}",
+            h.cve,
+            h.source_pkg,
+            h.binary_pkg,
+            h.installed,
+            fixed,
+            h.urgency,
+            cvss,
+            if h.kev { "KEV" } else { "" },
+            h.status
         );
     }
     println!("---");
@@ -1245,14 +1470,58 @@ mod refresh_tests {
         refresh_feeds(
             None,
             Some(dir.to_path_buf()),
-            vec![],
-            nvd.map(|p| p.to_path_buf()),
-            None,
-            nvd.is_none(),
-            Some(debsecan.to_path_buf()),
-            None,
+            FeedOpts {
+                suites: vec![],
+                nvd_file: nvd.map(|p| p.to_path_buf()),
+                nvd_url: None,
+                no_nvd: nvd.is_none(),
+                kev_file: None,
+                no_kev: true,
+                debsecan_file: Some(debsecan.to_path_buf()),
+                debsecan_url: None,
+            },
         )
         .unwrap()
+    }
+
+    /// Tiny CISA KEV catalog fixture: 2 good entries + 1 empty-cveID row.
+    const KEV_FIXTURE: &str = r#"{"title":"t","catalogVersion":"2026.12.17","count":3,"dateReleased":"2026-12-17T00:00:00.000Z","vulnerabilities":[
+    {"cveID":"CVE-2026-151128","vendorProject":"Perl","product":"perl","vulnerabilityName":"fixture","dateAdded":"2026-12-11","shortDescription":"fixture","requiredAction":"Apply updates","dueDate":"2026-12-31","knownRansomwareCampaignUse":"Known","notes":""},
+    {"cveID":"CVE-2024-0002","vendorProject":"Acme","product":"Widget","vulnerabilityName":"fixture 2","dateAdded":"2024-12-12","shortDescription":"fixture 2","requiredAction":"Apply updates","dueDate":"2025-01-01","knownRansomwareCampaignUse":"Unknown","notes":""},
+    {"cveID":"","vendorProject":"Bad","product":"Row","vulnerabilityName":"no cveID","dateAdded":"","shortDescription":"","requiredAction":"","dueDate":"","knownRansomwareCampaignUse":"","notes":""}
+    ]}"#;
+
+    #[test]
+    fn feeds_kev_stores_and_meta() {
+        let dir = workdir("kev");
+        let feed = dir.join("feed.txt");
+        std::fs::write(&feed, FEED_3).unwrap();
+        let kev = dir.join("kev.json");
+        std::fs::write(&kev, KEV_FIXTURE).unwrap();
+        let ok = refresh_feeds(
+            None,
+            Some(dir.to_path_buf()),
+            FeedOpts {
+                suites: vec![],
+                nvd_file: None,
+                nvd_url: None,
+                no_nvd: true,
+                kev_file: Some(kev),
+                no_kev: false,
+                debsecan_file: Some(feed),
+                debsecan_url: None,
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        let conn = db::open(&dir.join("sentinel.db")).unwrap();
+        let ids = kev::kev_ids(&conn);
+        assert!(ids.contains("CVE-2026-151128"));
+        assert!(ids.contains("CVE-2024-0002"));
+        assert_eq!(ids.len(), 2, "empty cveID rejected, not stored");
+        assert_eq!(feed_meta(&dir, "kev_rows").as_deref(), Some("2"));
+        assert!(feed_meta(&dir, "kev_refreshed_ms").is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn rows(dir: &std::path::Path) -> usize {

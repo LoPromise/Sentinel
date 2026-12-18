@@ -498,6 +498,7 @@ pub fn match_debsecan(
                         urgency: v.urgency.clone(),
                         nvd_score: None,
                         nvd_severity: None,
+                        kev: false,
                     });
                 }
             }

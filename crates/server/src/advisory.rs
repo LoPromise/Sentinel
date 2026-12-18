@@ -25,6 +25,11 @@ pub struct CveHit {
     pub nvd_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nvd_severity: Option<String>,
+    /// CISA KEV: the CVE is catalogued as exploited in the wild (set by
+    /// nvd::enrich_hits from the kev_cve table; false when the KEV feed
+    /// was never loaded).
+    #[serde(default)]
+    pub kev: bool,
 }
 
 /// Aggregate result of one matching run.

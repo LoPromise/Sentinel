@@ -491,6 +491,7 @@ async function pageAgentDetail(view, id) {
             { label: "status", val: (h) => h.status },
             { label: "urgency", num: true, val: (h) => sevNum(h.urgency) },
             { label: "CVSS", num: true, val: (h) => h.nvd_score },
+            { label: "KEV", num: true, val: (h) => (h.kev ? 1 : 0) },
           ], cves.hits, (h) =>
             "<tr><td class='mono'>" + esc(h.cve) + "</td>" +
             "<td class='mono'>" + esc(h.binary_pkg) + "</td>" +
@@ -498,7 +499,8 @@ async function pageAgentDetail(view, id) {
             "<td>" + (h.fixed_version ? "<span class='badge fix'>" + esc(h.fixed_version) + "</span>" : "<span class='dim'>none</span>") + "</td>" +
             "<td>" + esc(h.status) + "</td>" +
             "<td>" + lvlBadge(sevNum(h.urgency)) + "</td>" +
-            "<td>" + (h.nvd_score != null ? h.nvd_score.toFixed(1) + " " + esc(h.nvd_severity || "") : "—") + "</td></tr>")
+            "<td>" + (h.nvd_score != null ? h.nvd_score.toFixed(1) + " " + esc(h.nvd_severity || "") : "—") + "</td>" +
+            "<td>" + (h.kev ? "<span class='badge kev' title='CISA KEV: exploited in the wild'>KEV</span>" : "—") + "</td></tr>")
         : "<div class='empty'>No CVE hits — packages match the feed.</div>");
   }
 
@@ -568,6 +570,7 @@ async function pageVulns(view) {
       { label: "CVSS", num: true, val: (r) => r.c.nvd_score },
       { label: "severity", val: (r) => r.c.nvd_severity || "" },
       { label: "urgency", num: true, val: (r) => sevNum(r.c.urgency) },
+      { label: "KEV", num: true, val: (r) => (r.c.kev ? 1 : 0) },
       { label: "fix available?", num: true, val: (r) => (r.c.fixed_version ? 1 : 0) },
       { label: "agents", num: true, val: (r) => r.c.agents.length },
       { label: "packages", val: (r) => r.c.packages.map((p) => p.package).join(",") },
@@ -579,10 +582,11 @@ async function pageVulns(view) {
       "<td>" + (c.nvd_score != null ? c.nvd_score.toFixed(1) : "—") + "</td>" +
       "<td>" + esc(c.nvd_severity || "—") + "</td>" +
       "<td>" + lvlBadge(sevNum(c.urgency)) + "</td>" +
+      "<td>" + (c.kev ? "<span class='badge kev' title='CISA KEV: exploited in the wild'>KEV</span>" : "—") + "</td>" +
       "<td>" + (c.fixed_version ? "<span class='badge fix'>" + esc(c.fixed_version) + "</span>" : "<span class='dim'>no</span>") + "</td>" +
       "<td>" + c.agents.length + "</td>" +
       "<td>" + c.packages.map((p) => esc(p.package) + "@" + esc(p.installed)).join(", ") + "</td></tr>" +
-      "<tr id='vuln-detail-" + i + "' class='hidden'><td></td><td colspan='7'>" +
+      "<tr id='vuln-detail-" + i + "' class='hidden'><td></td><td colspan='8'>" +
         "<table><tr><th>agent</th><th>package</th><th>installed</th><th>status</th></tr>" +
         c.agents.map((ag) => "<tr>" + c.packages.map((p) =>
           "<td class='mono'>" + esc(ag) + "</td><td class='mono'>" + esc(p.package) + "</td>" +

@@ -177,7 +177,7 @@ mod tests {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
                 unsafe { System.alloc(layout) }
             }
-            unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+            unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
                 // leak on purpose — canary reads need the bytes untouched
             }
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {

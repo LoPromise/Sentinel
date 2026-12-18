@@ -234,7 +234,7 @@ pub fn parse_iso_ms(s: &str) -> i64 {
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
@@ -285,13 +285,17 @@ pub fn lookup(conn: &Connection, cve: &str) -> Option<(Option<f64>, String)> {
     .ok()
 }
 
-/// Attach NVD CVSS metadata to distro match hits (in place).
+/// Attach NVD CVSS metadata + the CISA KEV exploited-in-the-wild flag to
+/// distro match hits (in place). Both joins are cheap: one point lookup per
+/// hit against nvd_cve, one set membership against the KEV catalog.
 pub fn enrich_hits(conn: &Connection, hits: &mut [crate::advisory::CveHit]) {
+    let kev = crate::kev::kev_ids(conn);
     for h in hits.iter_mut() {
         if let Some((score, sev)) = lookup(conn, &h.cve) {
             h.nvd_score = score;
             h.nvd_severity = if sev.is_empty() { None } else { Some(sev) };
         }
+        h.kev = kev.contains(&h.cve);
     }
 }
 
@@ -435,6 +439,7 @@ mod tests {
                 urgency: "high".into(),
                 nvd_score: None,
                 nvd_severity: None,
+                kev: false,
             },
             crate::advisory::CveHit {
                 cve: "CVE-2020-1111".into(),
@@ -446,6 +451,7 @@ mod tests {
                 urgency: "low".into(),
                 nvd_score: None,
                 nvd_severity: None,
+                kev: false,
             },
         ];
         crate::nvd::enrich_hits(&conn, &mut hits);

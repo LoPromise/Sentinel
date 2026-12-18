@@ -68,6 +68,7 @@ tr.clickable:hover td { background: var(--panel2); cursor: pointer; }
 .badge.acked { background: #0d2117; color: var(--green); border-color: #1c4a30; }
 .badge.supp  { background: #21262d; color: var(--dim); }
 .badge.fix { background: #0d2117; color: var(--green); border-color: #1c4a30; }
+.badge.kev { background: #3d1114; color: #ff7b72; border-color: #7d2a30; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
 .dot.on { background: var(--green); }
 .dot.off { background: var(--red); }

@@ -1929,7 +1929,7 @@ async fn cves_refresh(
     let started = std::time::Instant::now();
     let (cfg_path, dir) = (st.config_path.clone(), st.data_dir.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        crate::refresh_feeds(cfg_path, Some(dir), vec![], None, None, false, None, None)
+        crate::refresh_feeds(cfg_path, Some(dir), crate::FeedOpts::default())
     })
     .await;
     st.refreshing.store(false, Ordering::SeqCst);
@@ -2040,10 +2040,15 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
                 "fixed_version": null,
                 "nvd_score": null,
                 "nvd_severity": null,
+                "kev": false,
                 "agents": [],
                 "packages": [],
                 })
             });
+            // Exploited-in-the-wild flag (CISA KEV catalog join).
+            if h.kev {
+                g["kev"] = serde_json::json!(true);
+            }
             // Keep the highest CVSS score seen for this CVE.
             if let Some(score) = h.nvd_score {
                 let cur = g["nvd_score"].as_f64().unwrap_or(f64::MIN);
@@ -2090,10 +2095,16 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
         }
     };
     cves.sort_by(|a, b| {
-        let sa = a["nvd_score"].as_f64().unwrap_or(-1.0);
-        let sb = b["nvd_score"].as_f64().unwrap_or(-1.0);
-        sb.partial_cmp(&sa)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        // Known-exploited first, then nvd score, then debsecan urgency
+        // (critical>high>...), then id.
+        let ka = a["kev"].as_bool().unwrap_or(false);
+        let kb = b["kev"].as_bool().unwrap_or(false);
+        kb.cmp(&ka)
+            .then_with(|| {
+                let sa = a["nvd_score"].as_f64().unwrap_or(-1.0);
+                let sb = b["nvd_score"].as_f64().unwrap_or(-1.0);
+                sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| {
                 urgency_rank(b["urgency"].as_str().unwrap_or(""))
                     .cmp(&urgency_rank(a["urgency"].as_str().unwrap_or("")))

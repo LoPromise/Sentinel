@@ -7,5 +7,6 @@ pub mod advisory;
 pub mod db;
 pub mod debsecan;
 pub mod dpkgver;
+pub mod kev;
 pub mod nvd;
 pub mod rules;
