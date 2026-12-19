@@ -935,7 +935,7 @@ async function pageUsers(view) {
           ).join("") + "</table>"
         : "<p class='err'>could not load users</p>") +
       "<div class='filters'>" +
-        "<label>username <input id='u-name' size='16' placeholder='e.g. heinrich'></label>" +
+        "<label>username <input id='u-name' size='16' placeholder='username'></label>" +
         "<label>password <input id='u-pass' type='password' placeholder='min 8 chars'></label>" +
         "<label>role <select id='u-role'><option value='viewer'>viewer</option><option value='admin'>admin</option></select></label>" +
         "<button id='u-new' class='primary'>Create user</button>" +
@@ -1027,8 +1027,10 @@ async function pageSettings(view) {
             "<tr><td class='mono' style='max-width:340px;overflow:hidden;text-overflow:ellipsis'>" + esc(k.key) + "</td>" +
             "<td>" + k.uses_remaining + "</td>" +
             "<td class='mono'>" + esc(fmtTime(k.created_ms)) + "</td>" +
-            "<td><button class='danger' data-revoke='" + esc(k.key) + "'>revoke</button></td></tr>"
-          ).join("") + "</table>"
+            "<td><button data-enroll='" + esc(k.key) + "'>enroll cmd</button> " +
+            "<button class='danger' data-revoke='" + esc(k.key) + "'>revoke</button></td></tr>"
+          ).join("") + "</table>" +
+          "<pre id='k-cmd' class='mono' style='display:none;white-space:pre-wrap;word-break:break-all;margin-top:10px'></pre>"
         : "<div class='empty'>no enrollment keys</div>");
   } else {
     keysHtml = "<h2>Enrollment keys</h2><p class='dim'>read-only role — key management requires admin</p>";
@@ -1072,6 +1074,30 @@ async function pageSettings(view) {
           await api("/api/v1/enrollment_keys/" + encodeURIComponent(b.dataset.revoke), { method: "DELETE" });
           loadView();
         } catch (e) { alert(e.message); }
+      };
+    });
+    // Per-key one-shot enroll command: pull agent + CA from this server, then
+    // enroll with the key. Shown in #k-cmd and copied to the clipboard.
+    const base = location.origin;
+    const hp = base.replace(/^https?:\/\//, "");
+    $$("[data-enroll]").forEach((b) => {
+      b.onclick = async () => {
+        const cmd =
+          "curl -sk " + base + "/api/v1/agent/bin -o sentinel-agent && " +
+          "curl -sk " + base + "/api/v1/agent/ca -o sentinel-ca.pem && " +
+          "chmod +x sentinel-agent && " +
+          "./sentinel-agent enroll --server " + hp +
+          " --ca-cert sentinel-ca.pem --enroll-key " + b.dataset.enroll;
+        const box = document.getElementById("k-cmd");
+        if (box) {
+          box.style.display = "block";
+          box.textContent = cmd;
+        }
+        try {
+          await navigator.clipboard.writeText(cmd);
+        } catch {
+          /* clipboard blocked — the visible box is the fallback */
+        }
       };
     });
   }

@@ -82,6 +82,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/", get(index))
         .route("/api/v1/health", get(health))
         .route("/api/v1/enroll", post(enroll))
+        .route("/api/v1/agent/bin", get(agent_bin))
+        .route("/api/v1/agent/ca", get(agent_ca))
         .route("/api/v1/agents", get(agents))
         .route("/api/v1/agents/{id}/events", get(agent_events))
         .route("/api/v1/agents/{id}/inventory", get(agent_inventory))
@@ -983,6 +985,67 @@ async fn agent_inventory(
 pub struct CvesQuery {
     /// Restrict matching to these suites; default: every suite in the feed store.
     pub suite: Option<Vec<String>>,
+}
+
+/// GET /api/v1/agent/bin — serve the agent binary sitting next to the server
+/// binary, so a new host can pull and enroll with nothing but curl. Public:
+/// the enrollment key is the secret, the binary is not.
+#[utoipa::path(
+ get,
+ path = "/api/v1/agent/bin",
+ tag = "agents",
+ responses(
+ (status = 200, description = "agent binary (application/octet-stream)"),
+ (status = 404, description = "no sentinel-agent next to the server binary"),
+ ),
+)]
+async fn agent_bin() -> axum::response::Response {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("sentinel-agent")))
+        .filter(|p| p.is_file());
+    let Some(path) = path else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "no sentinel-agent binary next to the server binary"
+            })),
+        )
+            .into_response();
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+                (
+                    axum::http::header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"sentinel-agent\"",
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => {
+            warn!("agent_bin read {}: {e}", path.display());
+            db_err()
+        }
+    }
+}
+
+/// GET /api/v1/agent/ca — the CA certificate PEM a new agent needs to trust
+/// the server. Public: certificates carry no secret.
+#[utoipa::path(
+ get,
+ path = "/api/v1/agent/ca",
+ tag = "agents",
+ responses((status = 200, description = "CA certificate PEM")),
+)]
+async fn agent_ca(State(st): State<ApiState>) -> axum::response::Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/x-pem-file")],
+        st.pki.ca_cert_pem.clone(),
+    )
+        .into_response()
 }
 
 /// Delete an agent and everything stored for it: events (the FTS5 shadow
@@ -2753,7 +2816,8 @@ async fn docs_html() -> axum::response::Response {
  paths(
  health, stats, events_fleet, search, ws,
  agents, agent_events, agent_inventory,
- agent_cves, agent_delete, cves_fleet, cves_fleet_hits,
+ agent_cves, agent_delete, agent_bin, agent_ca,
+ cves_fleet, cves_fleet_hits,
  alerts, alert_ack, alert_suppress, alert_clear_state,
  sca_fleet, sca_agent,
  malware_scans,
@@ -2796,6 +2860,8 @@ mod openapi_tests {
             "/api/v1/enroll",
             "/api/v1/agents/{id}",
             "/api/v1/agents/{id}/cves",
+            "/api/v1/agent/bin",
+            "/api/v1/agent/ca",
             "/api/v1/cves/fleet_hits",
             "/api/v1/alerts/{id}/suppress",
             "/api/v1/sca/{id}",
@@ -2817,6 +2883,6 @@ mod openapi_tests {
         ] {
             assert!(paths.contains_key(p), "missing path {p}");
         }
-        assert!(paths.len() >= 34, "only {} paths documented", paths.len());
+        assert!(paths.len() >= 36, "only {} paths documented", paths.len());
     }
 }

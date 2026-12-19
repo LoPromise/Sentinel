@@ -128,6 +128,8 @@ pub fn is_public_path(path: &str) -> bool {
             | "/api/v1/auth/logout"
             | "/api/v1/auth/me"
             | "/api/v1/enroll"
+            | "/api/v1/agent/bin"
+            | "/api/v1/agent/ca"
             | "/api/v1/openapi.json"
             | "/api/v1/docs"
     )
