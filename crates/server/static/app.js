@@ -1085,9 +1085,9 @@ async function pageSettings(view) {
         const cmd =
           "curl -sk " + base + "/api/v1/agent/bin -o sentinel-agent && " +
           "curl -sk " + base + "/api/v1/agent/ca -o sentinel-ca.pem && " +
-          "chmod +x sentinel-agent && " +
-          "./sentinel-agent enroll --server " + hp +
-          " --ca-cert sentinel-ca.pem --enroll-key " + b.dataset.enroll + " && " +
+          "chmod +x sentinel-agent && { " +
+          "[ -f sentinel-agent.toml ] || ./sentinel-agent enroll --server " + hp +
+          " --ca-cert sentinel-ca.pem --enroll-key " + b.dataset.enroll + "; } && " +
           "D=$(pwd) && " +
           "printf '[Unit]\\nDescription=Sentinel HIDS agent\\nAfter=network-online.target\\nWants=network-online.target\\n\\n[Service]\\nExecStart=%s/sentinel-agent run --config %s/sentinel-agent.toml\\nWorkingDirectory=%s\\nRestart=on-failure\\nRestartSec=10\\n\\n[Install]\\nWantedBy=multi-user.target\\n' \"$D\" \"$D\" \"$D\" > /etc/systemd/system/sentinel-agent.service && " +
           "systemctl daemon-reload && systemctl enable --now sentinel-agent";
