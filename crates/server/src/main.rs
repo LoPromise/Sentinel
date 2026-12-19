@@ -755,12 +755,21 @@ async fn run(
                                 continue;
                             }
                             // Due when never dispatched, or when the last
-                            // request is older than the host's interval.
+                            // request is older than the host's interval. A
+                            // no_agent dispatch never reached the agent —
+                            // it did not start a patch cycle — so retry it
+                            // after a short backoff instead of holding the
+                            // host for a full interval.
+                            const NO_AGENT_RETRY_MS: i64 = 3_600_000; // 1 h
                             let due = h
                                 .last_requested_ms
                                 .map_or(true, |t| {
-                                    now.saturating_sub(t)
-                                        >= i64::from(interval_h).saturating_mul(3_600_000)
+                                    let window = if h.last_status.as_deref() == Some("no_agent") {
+                                        NO_AGENT_RETRY_MS
+                                    } else {
+                                        i64::from(interval_h).saturating_mul(3_600_000)
+                                    };
+                                    now.saturating_sub(t) >= window
                                 });
                             if !due {
                                 continue;
@@ -801,7 +810,8 @@ async fn run(
                         }
                         // Stamp the global schedule when the round dispatched
                         // anything. Per-host due is driven by patch_runs, so
-                        // a dead host does not retrigger every 5 minutes.
+                        // a dead host retries hourly (no_agent backoff) rather
+                        // than every 5 minutes.
                         if dispatched_n > 0 {
                             if let Ok(g) = tdb.lock() {
                                 let mut cfg = crate::api::read_patch_config(&g);
