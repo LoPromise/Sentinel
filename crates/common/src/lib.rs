@@ -199,6 +199,32 @@ pub struct PatchReport {
     pub duration_ms: u64,
 }
 
+/// Package manager for an OS, derived from /etc/os-release identifiers
+/// (`id` + `id_like`, lowercased). The auto-patch agent picks its upgrade
+/// command with this (fixed argv, no shell); the server uses it to label
+/// the host list. Unknown identifiers -> None ("unsupported_os").
+pub fn package_manager(ids: &[String]) -> Option<&'static str> {
+    for id in ids {
+        let id = id.trim().to_ascii_lowercase();
+        if id == "debian" || id == "ubuntu" {
+            return Some("apt");
+        }
+        if matches!(
+            id.as_str(),
+            "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "ol"
+        ) {
+            return Some("dnf");
+        }
+        if id == "alpine" {
+            return Some("apk");
+        }
+        if id == "arch" || id == "archlinux" {
+            return Some("pacman");
+        }
+    }
+    None
+}
+
 /// Agent -> server audit record (Event.payload of kind "active_response").
 /// Also appended verbatim as NDJSON to the agent-local audit log (§4.8
 /// requires the audit trail on BOTH sides).
@@ -318,5 +344,26 @@ mod tests {
             ServerMsg::ScanVerdict { verdict, .. } => assert_eq!(verdict, "hit"),
             _ => panic!("wrong variant"),
         }
+    }
+
+    #[test]
+    fn package_manager_mapping() {
+        let s = |v: &str| vec![v.to_string()];
+        assert_eq!(package_manager(&s("debian")), Some("apt"));
+        assert_eq!(package_manager(&s("ubuntu")), Some("apt"));
+        // id_like fallback (e.g. Mint reports linuxmint + ubuntu)
+        assert_eq!(
+            package_manager(&[s("linuxmint"), s("ubuntu")].concat()),
+            Some("apt")
+        );
+        assert_eq!(package_manager(&s("fedora")), Some("dnf"));
+        assert_eq!(package_manager(&s("rocky")), Some("dnf"));
+        assert_eq!(package_manager(&s("alpine")), Some("apk"));
+        assert_eq!(package_manager(&s("arch")), Some("pacman"));
+        assert_eq!(package_manager(&s("archlinux")), Some("pacman"));
+        assert_eq!(package_manager(&s("freebsd")), None);
+        assert_eq!(package_manager(&[]), None);
+        // case/whitespace insensitive
+        assert_eq!(package_manager(&s(" DEBIAN ")), Some("apt"));
     }
 }

@@ -443,6 +443,15 @@ async fn run(
     // --- database + batched writer ---
     let db_path = cfg.data_dir.join("sentinel.db");
     let conn = db::open(&db_path)?;
+    // One-shot OS backfill (auto-patch generalization): copy the os-release
+    // identifiers from existing inventory events onto the agents rows, so
+    // the host list is complete before the next inventory arrives.
+    {
+        let n = db::backfill_agent_os(&conn);
+        if n > 0 {
+            info!("agent OS backfill: {n} agents updated from inventory");
+        }
+    }
     // M8: bootstrap the users table from [auth] — first start only; after
     // that the DB is canonical and the config hashes are the login fallback.
     match db::seed_users_from_config(
@@ -722,27 +731,41 @@ async fn run(
                             snap_day = day;
                             port.snapshot_vulns_all();
                         }
-                        // 2) auto-patch: due?
-                        let interval_h = {
+                        // 2) auto-patch: per-host due. The global schedule
+                        //    is the default; per-host overrides live in the
+                        //    agent_patch table (NULL = inherit).
+                        let hosts = {
                             let g = match tdb.lock() {
                                 Ok(g) => g,
                                 Err(_) => continue,
                             };
                             let cfg = crate::api::read_patch_config(&g);
-                            if !crate::api::patch_due(&cfg, now) {
+                            db::list_patch_hosts(&g)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|h| (h, cfg.enabled, cfg.interval_hours))
+                                .collect::<Vec<_>>()
+                        };
+                        let mut dispatched_n = 0usize;
+                        let mut delivered_n = 0usize;
+                        for (h, global_enabled, global_interval_h) in &hosts {
+                            let enabled = h.sched_enabled.unwrap_or(*global_enabled);
+                            let interval_h = h.sched_interval_hours.unwrap_or(*global_interval_h);
+                            if !enabled || interval_h == 0 {
                                 continue;
                             }
-                            cfg.interval_hours
-                        };
-                        let agents = {
-                            let g = match tdb.lock() {
-                                Ok(g) => g,
-                                Err(_) => continue,
-                            };
-                            db::list_agents(&g).unwrap_or_default()
-                        };
-                        let mut delivered_n = 0usize;
-                        for a in &agents {
+                            // Due when never dispatched, or when the last
+                            // request is older than the host's interval.
+                            let due = h
+                                .last_requested_ms
+                                .map_or(true, |t| {
+                                    now.saturating_sub(t)
+                                        >= i64::from(interval_h).saturating_mul(3_600_000)
+                                });
+                            if !due {
+                                continue;
+                            }
+                            dispatched_n += 1;
                             let request_id = uuid::Uuid::new_v4().to_string();
                             {
                                 let g = match tdb.lock() {
@@ -752,14 +775,14 @@ async fn run(
                                 if let Err(e) = g.execute(
                                     "INSERT INTO patch_runs(request_id, agent_id, status, requested_ms)
                                      VALUES (?1, ?2, 'requested', ?3)",
-                                    rusqlite::params![request_id, a.agent_id, now],
+                                    rusqlite::params![request_id, h.agent_id, now],
                                 ) {
                                     warn!("patch_runs insert failed: {e}");
                                     continue;
                                 }
                             }
                             let delivered = port.send_command(
-                                &a.agent_id,
+                                &h.agent_id,
                                 sentinel_common::ServerMsg::Command {
                                     name: "apt_upgrade".into(),
                                     args: serde_json::json!({"request_id": request_id}),
@@ -773,22 +796,25 @@ async fn run(
                                      WHERE request_id = ?1",
                                     rusqlite::params![request_id, now],
                                 );
-                                warn!(agent = %a.agent_id, "auto-patch not delivered (agent offline?)");
+                                warn!(agent = %h.agent_id, "auto-patch not delivered (agent offline?)");
                             }
                         }
-                        // Stamp the schedule (even a fully offline round counts,
-                        // so a dead agent does not retrigger every 5 minutes).
-                        if let Ok(g) = tdb.lock() {
-                            let mut cfg = crate::api::read_patch_config(&g);
-                            cfg.last_run_ms = now;
-                            if let Err(e) = crate::api::write_patch_config(&g, &cfg) {
-                                warn!("auto-patch config stamp failed: {e}");
+                        // Stamp the global schedule when the round dispatched
+                        // anything. Per-host due is driven by patch_runs, so
+                        // a dead host does not retrigger every 5 minutes.
+                        if dispatched_n > 0 {
+                            if let Ok(g) = tdb.lock() {
+                                let mut cfg = crate::api::read_patch_config(&g);
+                                cfg.last_run_ms = now;
+                                if let Err(e) = crate::api::write_patch_config(&g, &cfg) {
+                                    warn!("auto-patch config stamp failed: {e}");
+                                }
                             }
+                            info!(
+                                hosts = dispatched_n, delivered = delivered_n,
+                                "auto-patch round dispatched"
+                            );
                         }
-                        info!(
-                            agents = agents.len(), delivered = delivered_n,
-                            "auto-patch round dispatched (interval {interval_h} h)"
-                        );
                     }
                 }
             }

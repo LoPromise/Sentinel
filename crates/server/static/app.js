@@ -442,6 +442,7 @@ async function pageAgents(view) {
       { label: "", num: true, val: (a) => (a.last_seen_ms && Date.now() - a.last_seen_ms < 120000 ? 1 : 0) },
       { label: "agent", val: (a) => a.agent_id },
       { label: "hostname", val: (a) => a.hostname || "" },
+      { label: "os", val: (a) => a.os_name || a.os_id || "" },
       { label: "enrolled", num: true, val: (a) => a.enrolled_ms },
       { label: "last seen", num: true, val: (a) => a.last_seen_ms || 0 },
       { label: "CVE hits", num: true, val: (a) => hits[a.agent_id] },
@@ -455,6 +456,7 @@ async function pageAgents(view) {
         "<td><span class='dot " + dot + "'></span></td>" +
         "<td class='mono'>" + esc(a.agent_id) + "</td>" +
         "<td>" + esc(a.hostname || "—") + "</td>" +
+        "<td>" + esc(a.os_name || a.os_id || "—") + "</td>" +
         "<td class='mono'>" + esc(fmtTime(a.enrolled_ms)) + "</td>" +
         "<td>" + ago(a.last_seen_ms) + "</td>" +
         "<td>" + (h === undefined ? "<span class='dim'>no feed/inventory</span>" :
@@ -569,13 +571,13 @@ async function pageVulns(view) {
   /* --- state at a glance: vuln chart + auto-patch panel (never fatal) --- */
   let glance = "<p class='dim'>loading state…</p>";
   try {
-    const [vs, pcfg, runs, agents] = await Promise.all([
+    const [vs, pcfg, runs, hosts] = await Promise.all([
       api("/api/v1/stats/vulns?days=30").catch(() => null),
       api("/api/v1/patch/config").catch(() => null),
       api("/api/v1/patch/runs?limit=20").catch(() => []),
-      api("/api/v1/agents").catch(() => []),
+      api("/api/v1/patch/hosts").catch(() => []),
     ]);
-    glance = vulnGlance(vs, pcfg, runs, agents);
+    glance = vulnGlance(vs, pcfg, runs, hosts);
   } catch (e) {
     glance = "<p class='err'>" + esc(e.message) + "</p>";
   }
@@ -689,7 +691,7 @@ function vulnChart(byDay, days) {
     lines + dots + xlab + "</svg><div class='legend'>" + legend + "</div></div>";
 }
 
-function vulnGlance(vs, pcfg, runs, agents) {
+function vulnGlance(vs, pcfg, runs, hosts) {
   let html = "<h2>State at a glance</h2>";
   // 1) daily fleet vulnerability snapshot chart
   if (vs && vs.rows && vs.rows.length) {
@@ -715,30 +717,45 @@ function vulnGlance(vs, pcfg, runs, agents) {
     html += "<div class='empty'>No vulnerability snapshots yet — the daily snapshot timer " +
       "writes the first one within 5 minutes of server start.</div>";
   }
-  // 2) auto-patch schedule + run history
-  html += "<h2>Auto-patch (apt upgrade)</h2>";
+  // 2) auto-patch: status line + per-host schedules + run history
+  html += "<h2>Auto-patch</h2>";
   if (!pcfg) {
     html += "<p class='err'>could not load the auto-patch config</p>";
   } else {
-    const can = isAdmin();
-    html += "<div class='filters'>" +
-      (can
-        ? "<label><input type='checkbox' id='ap-enabled'" + (pcfg.enabled ? " checked" : "") + "> enabled</label>" +
-          "<label>interval (h) <input id='ap-hours' type='number' min='1' max='720' value='" + pcfg.interval_hours + "' size='5'></label>" +
-          "<button id='ap-save' class='primary'>Save schedule</button>"
-        : "<span class='dim' style='align-self:center'>schedule: " + (pcfg.enabled ? "enabled" : "disabled") +
-          ", every " + pcfg.interval_hours + " h</span>") +
-      (can && agents.length
-        ? "<label>run now on <select id='ap-agent'>" +
-          agents.map((a) => "<option value='" + esc(a.agent_id) + "'>" + esc(a.hostname || a.agent_id.slice(0, 13)) + "…</option>").join("") +
-          "</select></label><button id='ap-run'>Run now</button>"
-        : "") +
-      "</div>" +
-      "<p class='dim'>last dispatched: " + esc(fmtTime(pcfg.last_run_ms)) + " — last report: " +
-      patchStatusBadge(pcfg.last_status) + (pcfg.last_done_ms ? " " + ago(pcfg.last_done_ms) : "") +
-      ". The server pushes <code>apt-get update &amp;&amp; apt-get -y upgrade</code> (fixed argv, no shell) " +
-      "to every agent; agents carry their own kill switch (<code>auto_patch</code> in agent.toml).</p>";
+    html += "<p class='dim'>last dispatched: " + esc(fmtTime(pcfg.last_run_ms)) + " — last report: " +
+      patchStatusBadge(pcfg.last_status) + (pcfg.last_done_ms ? " " + ago(pcfg.last_done_ms) : "") + ".</p>";
   }
+  html += "<p class='dim'>Each due host is pushed its package manager's update + upgrade — apt-get, dnf, " +
+    "apk or pacman, picked from the host's <code>/etc/os-release</code> (fixed argv, no shell) — over the " +
+    "mTLS channel. Per-host schedule below: <b>save</b> pins a host to its own interval or switches it " +
+    "off; <b>inherit</b> falls back to the global default" +
+    (pcfg ? " (every " + pcfg.interval_hours + " h, " + (pcfg.enabled ? "enabled" : "disabled") + ")" : "") +
+    ". Agents carry a local kill switch (<code>auto_patch</code> in agent.toml). Upgraded package " +
+    "counts, exit codes and the reboot-required flag are recorded in Run history.</p>";
+  // Per-host schedule list (OS + manager + override-or-inherit schedule)
+  html += "<h3>Hosts</h3>" +
+    (hosts && hosts.length
+      ? "<table><tr><th>host</th><th>os</th><th>manager</th><th>schedule</th><th>last run</th><th></th></tr>" +
+        hosts.map((h) => {
+          const id = esc(h.agent_id);
+          const override = h.sched_enabled != null || h.sched_interval_hours != null;
+          const sched = isAdmin()
+            ? "<label><input type='checkbox' class='aph-on' data-id='" + id + "'" + (h.eff_enabled ? " checked" : "") + "> on</label> " +
+              "<input class='aph-hrs' data-id='" + id + "' type='number' min='1' max='720' size='4' value='" + h.eff_interval_hours + "'> h" +
+              (override ? " <button class='aph-inherit' data-id='" + id + "'>inherit</button>" : "") +
+              " <button class='aph-save' data-id='" + id + "'>save</button>"
+            : "<span class='dim'>" + (h.eff_enabled ? "on" : "off") + ", every " + h.eff_interval_hours + " h" +
+              (override ? " (override)" : " (global)") + "</span>";
+          return "<tr><td>" + esc(h.hostname || h.agent_id.slice(0, 13)) + "</td>" +
+            "<td>" + esc(h.os_name || h.os_id || "—") +
+              (h.os_version && !(h.os_name || "").includes(h.os_version) ? " " + esc(h.os_version) : "") + "</td>" +
+            "<td>" + (h.manager ? "<span class='badge p-ok'>" + esc(h.manager) + "</span>" : "<span class='dim'>unknown</span>") + "</td>" +
+            "<td>" + sched + "</td>" +
+            "<td>" + patchStatusBadge(h.last_status || "") +
+              (h.last_finished_ms ? " " + ago(h.last_finished_ms) : " <span class='dim'>never</span>") + "</td>" +
+            "<td>" + (isAdmin() ? "<button class='aph-run' data-id='" + id + "'>run now</button>" : "") + "</td></tr>";
+        }).join("") + "</table>"
+      : "<div class='empty'>no agents yet</div>");
   html += "<h3>Run history</h3>" +
     (runs && runs.length
       ? "<table><tr><th>requested</th><th>agent</th><th>status</th><th>exit</th><th>upgraded</th>" +
@@ -761,25 +778,28 @@ function vulnGlance(vs, pcfg, runs, agents) {
 }
 
 function wirePatch() {
-  const sv = $("#ap-save");
-  if (sv) sv.onclick = async () => {
-    const h = parseInt($("#ap-hours").value, 10);
-    if (!h || h < 1 || h > 720) return alert("interval must be 1..=720 hours");
+  // Per-host schedule overrides + on-demand runs (vulnGlance host table)
+  const putHost = async (id, body, btn) => {
+    btn.disabled = true;
     try {
-      await api("/api/v1/patch/config", {
-        method: "PUT",
-        body: { enabled: $("#ap-enabled").checked, interval_hours: h },
-      });
+      await api("/api/v1/patch/hosts/" + id, { method: "PUT", body });
       loadView();
-    } catch (e) { alert(e.message); }
+    } catch (e) { alert(e.message); loadView(); }
   };
-  const rb = $("#ap-run");
-  if (rb) rb.onclick = async () => {
-    const agent = $("#ap-agent").value;
-    if (!agent) return alert("pick an agent");
-    rb.disabled = true;
+  document.querySelectorAll(".aph-save").forEach((b) => (b.onclick = () => {
+    const id = b.dataset.id;
+    const hrs = parseInt(document.querySelector(".aph-hrs[data-id='" + id + "']").value, 10);
+    const on = document.querySelector(".aph-on[data-id='" + id + "']").checked;
+    if (!hrs || hrs < 1 || hrs > 720) return alert("interval must be 1..=720 hours");
+    putHost(id, { enabled: on, interval_hours: hrs }, b);
+  }));
+  document.querySelectorAll(".aph-inherit").forEach((b) => (b.onclick = () => {
+    putHost(b.dataset.id, { enabled: null, interval_hours: null }, b);
+  }));
+  document.querySelectorAll(".aph-run").forEach((b) => (b.onclick = async () => {
+    b.disabled = true;
     try {
-      const res = await api("/api/v1/patch/run", { method: "POST", body: { agent_id: agent } });
+      const res = await api("/api/v1/patch/run", { method: "POST", body: { agent_id: b.dataset.id } });
       alert("request " + res.request_id.slice(0, 8) + "… → " + res.status);
       loadView();
     } catch (e) {
@@ -788,7 +808,7 @@ function wirePatch() {
       alert(m);
       loadView();
     }
-  };
+  }));
 }
 
 window.toggleVuln = (i) => {

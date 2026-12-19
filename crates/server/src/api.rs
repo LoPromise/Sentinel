@@ -32,7 +32,7 @@ use axum::extract::ws::Message;
 use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use rusqlite::Connection;
 use rust_embed::RustEmbed;
@@ -121,6 +121,8 @@ pub fn router(state: ApiState) -> Router {
         )
         .route("/api/v1/patch/runs", get(patch_runs))
         .route("/api/v1/patch/run", post(patch_run))
+        .route("/api/v1/patch/hosts", get(patch_hosts))
+        .route("/api/v1/patch/hosts/{agent_id}", put(patch_host_put))
         .route("/api/v1/stats/vulns", get(stats_vulns))
         // M5 auth (§4.9)
         .route("/api/v1/auth/login", post(auth_login))
@@ -1740,13 +1742,6 @@ pub fn write_patch_config(conn: &rusqlite::Connection, cfg: &PatchConfig) -> any
     db::set_setting(conn, PATCH_CFG_KEY, &serde_json::to_string(cfg)?)
 }
 
-/// Schedule gate for the timer: enabled and last run older than the interval.
-pub fn patch_due(cfg: &PatchConfig, now_ms: i64) -> bool {
-    cfg.enabled
-        && now_ms.saturating_sub(cfg.last_run_ms)
-            >= i64::from(cfg.interval_hours).saturating_mul(3_600_000)
-}
-
 /// GET /api/v1/patch/config — auto-patch schedule state.
 #[utoipa::path(
     get,
@@ -1966,6 +1961,117 @@ async fn patch_run(
         })),
     )
         .into_response()
+}
+
+/// Per-host auto-patch view: OS identifiers + package manager + schedule
+/// override (NULL = inherit the global value) + latest patch run.
+#[derive(Serialize)]
+struct PatchHostOut {
+    #[serde(flatten)]
+    host: db::PatchHostRow,
+    manager: Option<&'static str>,
+    eff_enabled: bool,
+    eff_interval_hours: u32,
+}
+
+/// GET /api/v1/patch/hosts — the auto-patch host list: every agent with
+/// its OS, package manager, schedule and latest run.
+#[utoipa::path(
+    get,
+    path = "/api/v1/patch/hosts",
+    tag = "patch",
+    responses((status = 200, description = "per-host auto-patch list")),
+)]
+async fn patch_hosts(State(st): State<ApiState>) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let cfg = read_patch_config(&conn);
+    let out: Vec<PatchHostOut> = match db::list_patch_hosts(&conn) {
+        Ok(hosts) => hosts
+            .into_iter()
+            .map(|h| {
+                let mut ids = vec![h.os_id.clone()];
+                if !h.os_like.is_empty() {
+                    ids.extend(h.os_like.split_whitespace().map(str::to_string));
+                }
+                PatchHostOut {
+                    manager: sentinel_common::package_manager(&ids),
+                    eff_enabled: h.sched_enabled.unwrap_or(cfg.enabled),
+                    eff_interval_hours: h.sched_interval_hours.unwrap_or(cfg.interval_hours),
+                    host: h,
+                }
+            })
+            .collect(),
+        Err(_) => return db_err(),
+    };
+    drop(conn);
+    Json(out).into_response()
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct PatchHostReq {
+    /// Per-host schedule override; absent/None = inherit the global value.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub interval_hours: Option<u32>,
+}
+
+/// PUT /api/v1/patch/hosts/{agent_id} — admin: per-host schedule override.
+/// Fields left out (or sent as null) inherit the global schedule again.
+#[utoipa::path(
+    put,
+    path = "/api/v1/patch/hosts/{agent_id}",
+    tag = "patch",
+    request_body = PatchHostReq,
+    responses(
+        (status = 200, description = "saved"),
+        (status = 400, description = "bad interval"),
+        (status = 404, description = "unknown agent"),
+    ),
+)]
+async fn patch_host_put(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    axum::extract::Path(agent_id): axum::extract::Path<String>,
+    Json(req): Json<PatchHostReq>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    if let Some(h) = req.interval_hours {
+        if h == 0 || h > 720 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "interval_hours must be 1..=720"})),
+            )
+                .into_response();
+        }
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    if !db::agent_exists(&conn, &agent_id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "unknown agent"})),
+        )
+            .into_response();
+    }
+    if let Err(e) = db::set_agent_patch_schedule(&conn, &agent_id, req.enabled, req.interval_hours)
+    {
+        drop(conn);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
+    }
+    drop(conn);
+    Json(serde_json::json!({"ok": true})).into_response()
 }
 
 #[derive(Serialize)]
@@ -2826,7 +2932,7 @@ async fn docs_html() -> axum::response::Response {
  enroll, enrollment_keys_list, enrollment_key_create, enrollment_key_revoke,
  auth_login, auth_logout, auth_me, auth_password,
  users_list, users_create, users_delete, users_set_password,
- patch_config_get, patch_config_put, patch_runs, patch_run, stats_vulns,
+ patch_config_get, patch_config_put, patch_runs, patch_run, patch_hosts, patch_host_put, stats_vulns,
  openapi_json, docs_html
  ),
  components(schemas(
@@ -2841,7 +2947,8 @@ async fn docs_html() -> axum::response::Response {
  OwnPasswordReq,
  PatchConfig,
  PatchConfigReq,
- PatchRunReq
+ PatchRunReq,
+ PatchHostReq
  ))
 )]
 pub struct ApiDoc;
@@ -2877,12 +2984,14 @@ mod openapi_tests {
             "/api/v1/patch/config",
             "/api/v1/patch/runs",
             "/api/v1/patch/run",
+            "/api/v1/patch/hosts",
+            "/api/v1/patch/hosts/{agent_id}",
             "/api/v1/stats/vulns",
             "/api/v1/openapi.json",
             "/api/v1/docs",
         ] {
             assert!(paths.contains_key(p), "missing path {p}");
         }
-        assert!(paths.len() >= 36, "only {} paths documented", paths.len());
+        assert!(paths.len() >= 38, "only {} paths documented", paths.len());
     }
 }

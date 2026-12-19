@@ -106,6 +106,13 @@ CREATE TABLE IF NOT EXISTS patch_runs (
     output_tail     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_patch_runs_agent ON patch_runs(agent_id, requested_ms DESC);
+-- Per-host auto-patch schedule (auto-patch generalization): NULL columns
+-- inherit the global schedule; a row only carries the overrides.
+CREATE TABLE IF NOT EXISTS agent_patch (
+    agent_id       TEXT PRIMARY KEY,
+    enabled        INTEGER,
+    interval_hours INTEGER
+);
 CREATE TABLE IF NOT EXISTS vuln_stats (
     day_ms   INTEGER NOT NULL,
     agent_id TEXT NOT NULL,
@@ -437,6 +444,10 @@ pub struct AgentRow {
     pub enrolled_ms: i64,
     pub last_seen_ms: Option<i64>,
     pub last_rss_kb: Option<i64>,
+    pub os_id: String,
+    pub os_like: String,
+    pub os_version: String,
+    pub os_name: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -492,6 +503,21 @@ pub fn open(path: &Path) -> Result<Connection> {
              ALTER TABLE alerts ADD COLUMN acked_by TEXT NOT NULL DEFAULT '';
              ALTER TABLE alerts ADD COLUMN suppressed_ms INTEGER;
              ALTER TABLE alerts ADD COLUMN suppress_reason TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    // Auto-patch generalization: the agents row tracks the OS identifiers
+    // (flattened /etc/os-release keys from the inventory payload) so the
+    // host list can show the OS and pick the package manager.
+    let has_os: bool = conn
+        .prepare("SELECT os_id FROM agents LIMIT 0")
+        .map(|_| true)
+        .unwrap_or(false);
+    if !has_os {
+        conn.execute_batch(
+            "ALTER TABLE agents ADD COLUMN os_id TEXT NOT NULL DEFAULT '';
+             ALTER TABLE agents ADD COLUMN os_like TEXT NOT NULL DEFAULT '';
+             ALTER TABLE agents ADD COLUMN os_version TEXT NOT NULL DEFAULT '';
+             ALTER TABLE agents ADD COLUMN os_name TEXT NOT NULL DEFAULT '';",
         )?;
     }
     Ok(conn)
@@ -849,7 +875,8 @@ pub fn agent_exists(conn: &Connection, agent_id: &str) -> bool {
 
 pub fn list_agents(conn: &Connection) -> Result<Vec<AgentRow>> {
     let mut stmt = conn.prepare(
-        "SELECT agent_id, hostname, enrolled_ms, last_seen_ms, last_rss_kb
+        "SELECT agent_id, hostname, enrolled_ms, last_seen_ms, last_rss_kb,
+                os_id, os_like, os_version, os_name
          FROM agents ORDER BY last_seen_ms DESC NULLS LAST, agent_id",
     )?;
     let rows = stmt
@@ -860,10 +887,166 @@ pub fn list_agents(conn: &Connection) -> Result<Vec<AgentRow>> {
                 enrolled_ms: r.get(2)?,
                 last_seen_ms: r.get(3)?,
                 last_rss_kb: r.get(4)?,
+                os_id: r.get(5)?,
+                os_like: r.get(6)?,
+                os_version: r.get(7)?,
+                os_name: r.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+/// Store the OS identifiers parsed from an inventory payload (the agent
+/// flattens /etc/os-release into the payload root). Called from the
+/// agent-port ingest path and from the startup backfill.
+pub fn set_agent_os(
+    conn: &Connection,
+    agent_id: &str,
+    os_id: &str,
+    os_like: &str,
+    os_version: &str,
+    os_name: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE agents SET os_id = ?2, os_like = ?3, os_version = ?4, os_name = ?5
+         WHERE agent_id = ?1",
+        params![agent_id, os_id, os_like, os_version, os_name],
+    )?;
+    Ok(())
+}
+
+/// One-shot startup backfill: agents whose os_id is still empty get the
+/// identifiers from their newest inventory event, so the auto-patch host
+/// list is complete before the next inventory arrives. Returns the count
+/// of agents updated.
+pub fn backfill_agent_os(conn: &Connection) -> usize {
+    let agents = match list_agents(conn) {
+        Ok(a) => a,
+        Err(_) => return 0,
+    };
+    let mut n = 0;
+    for a in agents {
+        if !a.os_id.is_empty() {
+            continue;
+        }
+        let inv = match latest_inventory(conn, &a.agent_id) {
+            Ok(Some(v)) => v,
+            _ => continue,
+        };
+        if let serde_json::Value::Object(map) = &inv {
+            let s = |k: &str| {
+                map.get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let id = s("id");
+            if id.is_empty() {
+                continue;
+            }
+            let name = {
+                let pretty = s("pretty_name");
+                if pretty.is_empty() {
+                    s("name")
+                } else {
+                    pretty
+                }
+            };
+            if set_agent_os(
+                conn,
+                &a.agent_id,
+                &id,
+                &s("id_like"),
+                &s("version_id"),
+                &name,
+            )
+            .is_ok()
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Host-list row for the auto-patch page: agent + OS + per-host schedule
+/// override + latest patch run.
+#[derive(Debug, Clone, Serialize)]
+pub struct PatchHostRow {
+    pub agent_id: String,
+    pub hostname: String,
+    pub last_seen_ms: Option<i64>,
+    pub os_id: String,
+    pub os_like: String,
+    pub os_version: String,
+    pub os_name: String,
+    /// Per-host override; None = inherit the global schedule.
+    pub sched_enabled: Option<bool>,
+    pub sched_interval_hours: Option<u32>,
+    pub last_requested_ms: Option<i64>,
+    pub last_status: Option<String>,
+    pub last_finished_ms: Option<i64>,
+}
+
+pub fn list_patch_hosts(conn: &Connection) -> Result<Vec<PatchHostRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.agent_id, a.hostname, a.last_seen_ms,
+                a.os_id, a.os_like, a.os_version, a.os_name,
+                p.enabled, p.interval_hours,
+                (SELECT requested_ms FROM patch_runs r
+                  WHERE r.agent_id = a.agent_id
+                  ORDER BY requested_ms DESC, rowid DESC LIMIT 1),
+                (SELECT status FROM patch_runs r
+                  WHERE r.agent_id = a.agent_id
+                  ORDER BY requested_ms DESC, rowid DESC LIMIT 1),
+                (SELECT finished_ms FROM patch_runs r
+                  WHERE r.agent_id = a.agent_id
+                  ORDER BY requested_ms DESC, rowid DESC LIMIT 1)
+         FROM agents a
+         LEFT JOIN agent_patch p ON p.agent_id = a.agent_id
+         ORDER BY a.hostname, a.agent_id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(PatchHostRow {
+                agent_id: r.get(0)?,
+                hostname: r.get(1)?,
+                last_seen_ms: r.get(2)?,
+                os_id: r.get(3)?,
+                os_like: r.get(4)?,
+                os_version: r.get(5)?,
+                os_name: r.get(6)?,
+                sched_enabled: r.get::<_, Option<i32>>(7)?.map(|v| v != 0),
+                sched_interval_hours: r.get::<_, Option<i32>>(8)?.map(|v| v as u32),
+                last_requested_ms: r.get(9)?,
+                last_status: r.get(10)?,
+                last_finished_ms: r.get(11)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Upsert a per-host schedule override (NULL = inherit the global value).
+pub fn set_agent_patch_schedule(
+    conn: &Connection,
+    agent_id: &str,
+    enabled: Option<bool>,
+    interval_hours: Option<u32>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO agent_patch(agent_id, enabled, interval_hours)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(agent_id) DO UPDATE
+           SET enabled = excluded.enabled, interval_hours = excluded.interval_hours",
+        params![
+            agent_id,
+            enabled.map(|b| b as i32),
+            interval_hours.map(|h| h as i32)
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn recent_events(conn: &Connection, agent_id: &str, limit: i64) -> Result<Vec<EventRow>> {
@@ -2031,6 +2214,66 @@ mod tests {
         let none = delete_agent(&conn, "nobody").unwrap();
         assert!(!none.agent_row);
         assert_eq!(none.total(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_hosts_os_and_schedule() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-dbtest-patch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("test.db")).unwrap();
+
+        conn.execute(
+            "INSERT INTO agents(agent_id, hostname, enrolled_ms) VALUES ('a1','nas1',1),('a2','nas2',2)",
+            [],
+        )
+        .unwrap();
+
+        // OS backfill from stored inventory events (os-release flattened
+        // into the payload root).
+        let payload = r#"{"id":"debian","id_like":"ubuntu","version_id":"13","pretty_name":"Debian GNU/Linux 13"}"#;
+        conn.execute(
+            "INSERT INTO events(agent_id, kind, ts_ms, payload) VALUES ('a1','inventory',10,?1),('a2','inventory',10,?1)",
+            params![payload],
+        )
+        .unwrap();
+        assert_eq!(backfill_agent_os(&conn), 2);
+        let hosts = list_patch_hosts(&conn).unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].os_id, "debian");
+        assert_eq!(hosts[0].os_like, "ubuntu");
+        assert_eq!(hosts[0].os_name, "Debian GNU/Linux 13");
+        assert_eq!(hosts[0].sched_enabled, None); // inherit
+                                                  // Second backfill is a no-op (os_id already set).
+        assert_eq!(backfill_agent_os(&conn), 0);
+
+        // Per-host override + latest run surface.
+        set_agent_patch_schedule(&conn, "a1", Some(false), Some(48)).unwrap();
+        conn.execute(
+            "INSERT INTO patch_runs(request_id, agent_id, status, requested_ms, finished_ms)
+             VALUES ('r1','a1','ok',100,150)",
+            [],
+        )
+        .unwrap();
+        let hosts = list_patch_hosts(&conn).unwrap();
+        let a1 = hosts.iter().find(|h| h.agent_id == "a1").unwrap();
+        assert_eq!(a1.sched_enabled, Some(false));
+        assert_eq!(a1.sched_interval_hours, Some(48));
+        assert_eq!(a1.last_status.as_deref(), Some("ok"));
+        // a2 untouched: inherits, never dispatched.
+        let a2 = hosts.iter().find(|h| h.agent_id == "a2").unwrap();
+        assert_eq!(a2.sched_enabled, None);
+        assert_eq!(a2.last_requested_ms, None);
+
+        // Upsert replaces the override; clearing both = inherit again.
+        set_agent_patch_schedule(&conn, "a1", Some(true), None).unwrap();
+        set_agent_patch_schedule(&conn, "a1", None, None).unwrap();
+        let hosts = list_patch_hosts(&conn).unwrap();
+        let a1 = hosts.iter().find(|h| h.agent_id == "a1").unwrap();
+        assert_eq!(a1.sched_enabled, None);
+        assert_eq!(a1.sched_interval_hours, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

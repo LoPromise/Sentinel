@@ -635,6 +635,30 @@ impl AgentPort {
         for ev in &events {
             if ev.kind == "inventory" {
                 findings.extend(self.pkg_drift(&agent_id, ev, now_ms));
+                // OS tracking (auto-patch generalization): the agent
+                // flattens /etc/os-release into the inventory payload root;
+                // copy the identifiers onto the agents row so the host
+                // list can show the OS and the package manager.
+                if let serde_json::Value::Object(map) = &ev.payload {
+                    let s = |k: &str| map.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    let id = s("id");
+                    if !id.is_empty() {
+                        let pretty = s("pretty_name");
+                        let name = if pretty.is_empty() { s("name") } else { pretty };
+                        if let Ok(guard) = self.db.lock() {
+                            if let Err(e) = db::set_agent_os(
+                                &guard,
+                                &agent_id,
+                                &id,
+                                &s("id_like"),
+                                &s("version_id"),
+                                &name,
+                            ) {
+                                debug!("set_agent_os {agent_id}: {e}");
+                            }
+                        }
+                    }
+                }
             }
         }
 
