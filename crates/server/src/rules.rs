@@ -405,7 +405,7 @@ mod tests {
         let toml = r#"
 [[decoder]]
 name = "sshd"
-regex = 'sshd\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
+regex = 'sshd(-session)?\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
 
 [[rule]]
 id = 5701
@@ -529,6 +529,24 @@ value = "suid_added"
             "rootcheck hidden_proc: LISTEN socket on port 31337 (inode 123) has no owning process",
         );
         assert!(hits.iter().any(|h| h.rule_id == 7001), "{hits:?}");
+        // Debian 13 journald names: "sshd-session[...]" and "sudo[pid]:" must
+        // decode and fire the auth rules (regression: old regexes missed them)
+        let ssh = rs.evaluate(
+            "agent-1",
+            "sshd-session[146788]: Invalid user baduser1 from 127.0.0.1 port 59514",
+        );
+        assert!(
+            ssh.iter().any(|h| h.rule_id == 5701),
+            "sshd-session line must fire 5701: {ssh:?}"
+        );
+        let sudo = rs.evaluate(
+            "agent-1",
+            "sudo[4242]: pam_unix(sudo:auth): authentication failure; logname= uid=0 user=root",
+        );
+        assert!(
+            sudo.iter().any(|h| h.rule_id == 5703),
+            "sudo[pid] journald line must fire 5703: {sudo:?}"
+        );
     }
     #[test]
     fn invalid_rule_rejected() {

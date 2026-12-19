@@ -3,15 +3,18 @@
 #
 # Fields are extracted with named regex groups ( (?P<name>...) ).
 
-# SSH daemon lines: "sshd[1234]: Failed password for ..."
+# SSH daemon lines: "sshd[1234]: Failed password for ..." — Debian 13+
+# splits the daemon into "sshd-session[...]" (pre-auth/session processes),
+# so both identifiers must decode.
 [[decoder]]
 name = "sshd"
-regex = 'sshd\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
+regex = 'sshd(-session)?\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
 
-# sudo lines: "sudo: pam_unix(sudo:auth): authentication failure ..."
+# sudo lines: journald "sudo[123]: pam_unix(sudo:auth): ..." and classic
+# "sudo: pam_unix(sudo:auth): authentication failure ..."
 [[decoder]]
 name = "sudo"
-regex = 'sudo:\s*(?P<msg>.*)$'
+regex = 'sudo(\[\d+\])?:\s*(?P<msg>.*)$'
 
 # su lines: "su: authentication failure" / "su[123]: FAILED SU (to root)"
 [[decoder]]
