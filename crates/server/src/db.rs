@@ -122,6 +122,14 @@ CREATE TABLE IF NOT EXISTS vuln_stats (
     medium   INTEGER NOT NULL DEFAULT 0,
     low      INTEGER NOT NULL DEFAULT 0,
     kev      INTEGER NOT NULL DEFAULT 0,
+    -- Active-only series (post-M10): hits the debsecan feed carries no fix
+    -- version for yet (status open/undetermined). NULL on rows written
+    -- before these columns existed — `backfill-vuln-stats` fills them in.
+    active_hits     INTEGER,
+    active_critical INTEGER,
+    active_high     INTEGER,
+    active_medium   INTEGER,
+    active_low      INTEGER,
     PRIMARY KEY (day_ms, agent_id)
 );
 CREATE TABLE IF NOT EXISTS debsecan_vulns (
@@ -518,6 +526,22 @@ pub fn open(path: &Path) -> Result<Connection> {
              ALTER TABLE agents ADD COLUMN os_like TEXT NOT NULL DEFAULT '';
              ALTER TABLE agents ADD COLUMN os_version TEXT NOT NULL DEFAULT '';
              ALTER TABLE agents ADD COLUMN os_name TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    // Active-vulnerability series (post-M10): the vulns chart switched to
+    // active-only counts (hits with no fix version in the feed yet). Old
+    // databases keep NULL active columns — `backfill-vuln-stats` fills them.
+    let has_active: bool = conn
+        .prepare("SELECT active_hits FROM vuln_stats LIMIT 0")
+        .map(|_| true)
+        .unwrap_or(false);
+    if !has_active {
+        conn.execute_batch(
+            "ALTER TABLE vuln_stats ADD COLUMN active_hits INTEGER;
+             ALTER TABLE vuln_stats ADD COLUMN active_critical INTEGER;
+             ALTER TABLE vuln_stats ADD COLUMN active_high INTEGER;
+             ALTER TABLE vuln_stats ADD COLUMN active_medium INTEGER;
+             ALTER TABLE vuln_stats ADD COLUMN active_low INTEGER;",
         )?;
     }
     Ok(conn)
@@ -1379,6 +1403,32 @@ pub fn latest_inventory_with_ts(
     );
     match res {
         Ok(v) => Ok(Some(v)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Latest inventory for an agent whose event is at or before `ts_ms` — the
+/// state the agent was in when a vuln_stats day bucket was recorded
+/// (backfill-vuln-stats). Newest event wins.
+pub fn latest_inventory_before(
+    conn: &Connection,
+    agent_id: &str,
+    ts_ms: i64,
+) -> Result<Option<serde_json::Value>> {
+    let res = conn.query_row(
+        "SELECT payload FROM events WHERE agent_id = ?1 AND kind = 'inventory' AND ts_ms <= ?2
+         ORDER BY ts_ms DESC, id DESC LIMIT 1",
+        params![agent_id, ts_ms],
+        |r| {
+            let s: String = r.get(0)?;
+            Ok(s)
+        },
+    );
+    match res {
+        Ok(s) => Ok(Some(
+            serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)),
+        )),
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -2275,6 +2325,47 @@ mod tests {
         assert_eq!(a1.sched_enabled, None);
         assert_eq!(a1.sched_interval_hours, None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pre-active-columns database converges via the guarded ALTER: the
+    /// existing row survives, active columns stay NULL, reopen is a no-op.
+    #[test]
+    fn vuln_stats_active_columns_migration() {
+        let dir = std::env::temp_dir()
+            .join(format!("sentinel-dbtest-vulnactive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // pre-M10 schema, one row
+        {
+            let conn = rusqlite::Connection::open(dir.join("test.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE vuln_stats (
+                    day_ms INTEGER NOT NULL, agent_id TEXT NOT NULL,
+                    hits INTEGER NOT NULL DEFAULT 0, critical INTEGER NOT NULL DEFAULT 0,
+                    high INTEGER NOT NULL DEFAULT 0, medium INTEGER NOT NULL DEFAULT 0,
+                    low INTEGER NOT NULL DEFAULT 0, kev INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (day_ms, agent_id));
+                 INSERT INTO vuln_stats VALUES (1000, 'a', 5, 1, 2, 2, 0, 0);",
+            )
+            .unwrap();
+        }
+        let conn = open(&dir.join("test.db")).unwrap();
+        let (hits, ah, ac): (i64, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT hits, active_hits, active_critical FROM vuln_stats",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((hits, ah, ac), (5, None, None));
+        // reopen is idempotent (migration is a no-op, data intact)
+        drop(conn);
+        let conn = open(&dir.join("test.db")).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vuln_stats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

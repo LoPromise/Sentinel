@@ -204,6 +204,21 @@ enum Cmd {
         #[arg(long = "suite")]
         suites: Vec<String>,
     },
+    /// Recompute the active-only vuln_stats series for stored day buckets:
+    /// per (day, agent), re-match that day's last inventory event against
+    /// the CURRENT debsecan feed and fill active_hits / active_critical /
+    /// active_high / active_medium / active_low. Rows that already carry
+    /// active values are skipped unless --force. (The columns were added
+    /// after the snapshot timer shipped, so old buckets have NULLs.)
+    BackfillVulnStats {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Also recompute days that already have active values
+        #[arg(long)]
+        force: bool,
+    },
     /// Hash a password (argon2id) and print the PHC string for the config's
     /// [auth] section. Reads the password from a TTY prompt, or from stdin
     /// when piped (`printf '%s' "$pw" | sentinel-server hash-password`).
@@ -292,6 +307,17 @@ async fn main() -> Result<()> {
             dpkg_status,
             suites,
         } => cves_cmd(config, data_dir, agent_id, dpkg_status, suites),
+        Cmd::BackfillVulnStats {
+            config,
+            data_dir,
+            force,
+        } => {
+            let (filled, skipped) = backfill_vuln_stats(config, data_dir, force)?;
+            println!(
+                "OK: vuln_stats active backfill — {filled} row(s) filled, {skipped} skipped"
+            );
+            Ok(())
+        }
         Cmd::HashPassword => hash_password_cmd(),
         Cmd::Backup {
             dest,
@@ -1472,13 +1498,23 @@ fn cves_cmd(
             .filter_map(|p| {
                 let name = p.get("name")?.as_str()?.to_string();
                 let version = p.get("version")?.as_str()?.to_string();
-                // Agent inventory does not carry the dpkg Source field yet, so
-                // the source package falls back to the binary name (debsecan
-                // does the same when a stanza has no Source: field).
+                // Prefer the inventory's dpkg Source fields when the agent
+                // carries them (same mapping as the API's payload_packages);
+                // fall back to the binary name/version (debsecan does the
+                // same for stanzas without a Source: field).
+                let source = p
+                    .get("source")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string);
+                let source_version = p
+                    .get("source_version")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string);
+                let has_source_field = source.is_some();
                 Some(debsecan::InstalledPkg {
-                    source: name.clone(),
-                    source_version: version.clone(),
-                    has_source_field: false,
+                    source: source.unwrap_or_else(|| name.clone()),
+                    source_version: source_version.unwrap_or_else(|| version.clone()),
+                    has_source_field,
                     name,
                     version,
                 })
@@ -1526,6 +1562,135 @@ fn cves_cmd(
         rep.packages_without_source
     );
     Ok(())
+}
+
+/// Map an inventory payload's packages.packages entries to debsecan input:
+/// prefer the dpkg Source fields when present, else fall back to the binary
+/// name/version (same semantics as api::payload_packages and debsecan's own
+/// rate_system).
+fn inventory_packages(arr: &[serde_json::Value]) -> Vec<debsecan::InstalledPkg> {
+    arr.iter()
+        .filter_map(|p| {
+            let name = p.get("name")?.as_str()?.to_string();
+            let version = p.get("version")?.as_str()?.to_string();
+            let source = p
+                .get("source")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+            let source_version = p
+                .get("source_version")
+                .and_then(|s| s.as_str())
+                .map(str::to_string);
+            let has_source_field = source.is_some();
+            Some(debsecan::InstalledPkg {
+                source: source.unwrap_or_else(|| name.clone()),
+                source_version: source_version.unwrap_or_else(|| version.clone()),
+                has_source_field,
+                name,
+                version,
+            })
+        })
+        .collect()
+}
+
+/// One-off backfill of the active-only vuln_stats series (see
+/// Cmd::BackfillVulnStats). For every (day_ms, agent) bucket: take the last
+/// inventory event at or before the day's UTC end and re-match it against
+/// the CURRENT debsecan feed (approximation: the feed as of today), then
+/// fill the active_* columns. Buckets that already carry active values are
+/// skipped unless force. Returns (filled, skipped).
+fn backfill_vuln_stats(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    force: bool,
+) -> Result<(usize, usize)> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    let conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
+    let suites = debsecan::stored_suites(&conn).unwrap_or_default();
+    if suites.is_empty() {
+        bail!("no feeds loaded; run `sentinel-server refresh-feeds`");
+    }
+    let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
+
+    let rows: Vec<(i64, String)> = {
+        let mut s = conn.prepare(
+            "SELECT day_ms, agent_id FROM vuln_stats
+             WHERE (?1 = 1 OR active_hits IS NULL)
+             ORDER BY day_ms ASC",
+        )?;
+        let mapped: Vec<(i64, String)> = s
+            .query_map(rusqlite::params![force as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        mapped
+    };
+
+    let mut filled = 0usize;
+    let mut skipped = 0usize;
+    for (day_ms, agent_id) in &rows {
+        // The inventory the snapshot timer saw that day: the last event at
+        // or before the day's UTC end (day_ms is midnight UTC of the day).
+        let day_end = day_ms + 86_399_999;
+        let payload = match db::latest_inventory_before(&conn, agent_id, day_end)? {
+            Some(p) => p,
+            None => {
+                eprintln!("backfill {agent_id} @{day_ms}: no inventory by then — skipped");
+                skipped += 1;
+                continue;
+            }
+        };
+        let Some(arr) = payload
+            .get("packages")
+            .and_then(|p| p.get("packages"))
+            .and_then(|a| a.as_array())
+        else {
+            eprintln!("backfill {agent_id} @{day_ms}: no packages array — skipped");
+            skipped += 1;
+            continue;
+        };
+        let packages = inventory_packages(arr);
+        let rep = match debsecan::match_debsecan(&conn, &packages, &suite_refs) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("backfill {agent_id} @{day_ms}: match failed: {e} — skipped");
+                skipped += 1;
+                continue;
+            }
+        };
+        let active: Vec<advisory::CveHit> = rep
+            .hits
+            .iter()
+            .filter(|h| advisory::is_active_hit(h))
+            .cloned()
+            .collect();
+        let act = advisory::sev_kev_counts(&conn, &active);
+        conn.execute(
+            "UPDATE vuln_stats SET active_hits = ?3, active_critical = ?4, active_high = ?5,
+                    active_medium = ?6, active_low = ?7
+             WHERE day_ms = ?1 AND agent_id = ?2",
+            rusqlite::params![
+                day_ms,
+                agent_id,
+                active.len() as i64,
+                act.0 as i64,
+                act.1 as i64,
+                act.2 as i64,
+                act.3 as i64
+            ],
+        )?;
+        filled += 1;
+        eprintln!(
+            "backfill {agent_id} @{day_ms}: active={} a crit={} high={} med={} low={}",
+            active.len(),
+            act.0,
+            act.1,
+            act.2,
+            act.3
+        );
+    }
+    Ok((filled, skipped))
 }
 
 /// Drain dirty anomaly state into DB rows (rate baselines + per-agent docs).
@@ -1750,6 +1915,51 @@ mod refresh_tests {
         assert!(!refresh(&dir, &feed, Some(&bad_nvd)));
         assert_eq!(rows(&dir), 3, "debsecan stored despite the nvd failure");
         assert!(feed_meta(&dir, "feed_error").unwrap().contains("nvd"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// backfill-vuln-stats: re-match each day's last inventory against the
+    /// current feed and fill the active_* columns. NULL rows get filled,
+    /// filled rows are skipped unless --force.
+    #[test]
+    fn backfill_vuln_stats_fills_active_columns() {
+        let dir = workdir("vulnbackfill");
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let conn = db::open(&dir.join("sentinel.db")).unwrap();
+            conn.execute_batch(
+                "INSERT INTO agents(agent_id, hostname, enrolled_ms) VALUES ('a1','TestHost',0);
+                 INSERT INTO debsecan_vulns(suite, pkg, cve, is_binary, urgency, fix_available, unstable_version, other_versions)
+                 VALUES ('trixie','openssl','CVE-2024-0001',0,'high',0,'',''),
+                        ('trixie','zlib','CVE-2024-0002',0,'low',1,'2.2','');
+                 INSERT INTO nvd_cve(cve_id, severity) VALUES ('CVE-2024-0001','HIGH');
+                 INSERT INTO events(agent_id, kind, ts_ms, payload) VALUES
+                   ('a1','inventory',1000,'{\"packages\":{\"packages\":[{\"name\":\"openssl\",\"version\":\"1.1.1\"},{\"name\":\"zlib\",\"version\":\"1.3\"}]}}');
+                 INSERT INTO vuln_stats(day_ms, agent_id, hits, critical, high, medium, low, kev)
+                   VALUES (86_400_000,'a1',2,0,1,0,1,0);",
+            )
+            .unwrap();
+        }
+        // openssl 1.1.1 vs an open feed entry -> active (HIGH via nvd);
+        // zlib 1.3 < 2.2 but the feed carries a fix -> not active.
+        let (filled, skipped) = backfill_vuln_stats(None, Some(dir.clone()), false).unwrap();
+        assert_eq!((filled, skipped), (1, 0));
+        let conn = db::open(&dir.join("sentinel.db")).unwrap();
+        let row: (i64, i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT active_hits, active_critical, active_high, active_medium, active_low
+                 FROM vuln_stats",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (1, 0, 1, 0, 0));
+        // Second run: the row already carries active values -> not selected.
+        let (filled, skipped) = backfill_vuln_stats(None, Some(dir.clone()), false).unwrap();
+        assert_eq!((filled, skipped), (0, 0));
+        // --force recomputes it anyway.
+        let (filled, _) = backfill_vuln_stats(None, Some(dir.clone()), true).unwrap();
+        assert_eq!(filled, 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

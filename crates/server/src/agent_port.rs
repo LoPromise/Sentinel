@@ -535,57 +535,50 @@ impl AgentPort {
                 return;
             }
         };
-        let kev_ids: std::collections::HashSet<String> = conn
-            .prepare("SELECT cve_id FROM kev_cve")
-            .and_then(|mut s| {
-                s.query_map([], |r| r.get::<_, String>(0))
-                    .map(|rows| rows.filter_map(Result::ok).collect())
-            })
-            .unwrap_or_default();
-        let (mut crit, mut high, mut med, mut low, mut kev) = (0u32, 0u32, 0u32, 0u32, 0u32);
-        // Severity comes from the NVD store (debsecan urgency is sparse —
-        // ~92% of entries carry none), same source the fleet UI shows.
-        let mut sev_stmt = conn
-            .prepare("SELECT severity FROM nvd_cve WHERE cve_id = ?1")
-            .ok();
-        for h in &report.hits {
-            if kev_ids.contains(&h.cve) {
-                kev += 1;
-            }
-            if let Some(stmt) = sev_stmt.as_mut() {
-                if let Ok(sev) = stmt.query_row([h.cve.as_str()], |r| r.get::<_, String>(0)) {
-                    match sev.as_str() {
-                        "CRITICAL" => crit += 1,
-                        "HIGH" => high += 1,
-                        "MEDIUM" => med += 1,
-                        "LOW" => low += 1,
-                        _ => {}
-                    }
-                }
-            }
-        }
+        // Severity/KEV classification comes from the NVD store (shared with
+        // the backfill-vuln-stats CLI); the active series counts the hits
+        // the feed carries no fix version for yet (open/undetermined).
+        let all = crate::advisory::sev_kev_counts(conn, &report.hits);
+        let active: Vec<crate::advisory::CveHit> = report
+            .hits
+            .iter()
+            .filter(|h| crate::advisory::is_active_hit(h))
+            .cloned()
+            .collect();
+        let act = crate::advisory::sev_kev_counts(conn, &active);
         let day_ms = today_ms();
         if let Err(e) = conn.execute(
-            "INSERT INTO vuln_stats(day_ms, agent_id, hits, critical, high, medium, low, kev)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO vuln_stats(day_ms, agent_id, hits, critical, high, medium, low, kev,
+                                    active_hits, active_critical, active_high, active_medium, active_low)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(day_ms, agent_id) DO UPDATE SET
                hits = excluded.hits, critical = excluded.critical, high = excluded.high,
-               medium = excluded.medium, low = excluded.low, kev = excluded.kev",
+               medium = excluded.medium, low = excluded.low, kev = excluded.kev,
+               active_hits = excluded.active_hits, active_critical = excluded.active_critical,
+               active_high = excluded.active_high, active_medium = excluded.active_medium,
+               active_low = excluded.active_low",
             rusqlite::params![
                 day_ms,
                 agent_id,
                 report.hits.len() as i64,
-                crit as i64,
-                high as i64,
-                med as i64,
-                low as i64,
-                kev as i64
+                all.0 as i64,
+                all.1 as i64,
+                all.2 as i64,
+                all.3 as i64,
+                all.4 as i64,
+                active.len() as i64,
+                act.0 as i64,
+                act.1 as i64,
+                act.2 as i64,
+                act.3 as i64
             ],
         ) {
             warn!(agent = %agent_id, "vuln_stats upsert failed: {e}");
         } else {
-            info!(agent = %agent_id, "vuln snapshot stored: hits={} crit={} high={} med={} low={} kev={}",
-                report.hits.len(), crit, high, med, low, kev);
+            info!(agent = %agent_id,
+                "vuln snapshot stored: hits={} crit={} high={} med={} low={} kev={} | active={} a crit={} high={} med={} low={}",
+                report.hits.len(), all.0, all.1, all.2, all.3, all.4,
+                active.len(), act.0, act.1, act.2, act.3);
         }
     }
 

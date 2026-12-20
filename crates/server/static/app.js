@@ -606,59 +606,76 @@ async function pageVulns(view) {
   wire();
   wirePatch();
 
-  /* --- fleet CVE table (appended below the glance section) --- */
-  let data;
-  try {
-    data = await api("/api/v1/cves/fleet_hits");
-  } catch (e) {
-    view.innerHTML += "<div class='empty'>" + esc(e.message) + "</div>";
-    wire();
-    return;
-  }
-  const noInv = data.agents_no_inventory ?? [];
-  if (!Array.isArray(data.cves) || !data.cves.length) {
-    view.innerHTML += "<h2>Fleet CVE hits</h2><div class='empty'>No CVE hits across the fleet." +
-      (noInv.length ? " (no inventory: " + esc(noInv.join(", ")) + ")" : "") + "</div>";
-    wire();
-    return;
-  }
-  const rows = data.cves.map((c, i) => ({ c, i }));
-  view.innerHTML +=
-    "<h2>Fleet CVE hits <span class='dim' style='font-size:13px'>(" + data.cves.length +
-    " CVEs, suites: " + esc(data.suites.join(", ")) + ")</span></h2>" +
-    (data.agents_no_inventory.length
-      ? "<p class='warn'>agents without inventory: " + esc(data.agents_no_inventory.join(", ")) + "</p>" : "") +
-    sortableTable("vulns", [
-      { label: "", num: true, val: (r) => r.i },
-      { label: "CVE", val: (r) => r.c.cve },
-      { label: "CVSS", num: true, val: (r) => r.c.nvd_score },
-      { label: "severity", val: (r) => r.c.nvd_severity || "" },
-      { label: "urgency", num: true, val: (r) => sevNum(r.c.urgency) },
-      { label: "KEV", num: true, val: (r) => (r.c.kev ? 1 : 0) },
-      { label: "fix available?", num: true, val: (r) => (r.c.fixed_version ? 1 : 0) },
-      { label: "agents", num: true, val: (r) => r.c.agents.length },
-      { label: "packages", val: (r) => r.c.packages.map((p) => p.package).join(",") },
-    ], rows, (r) => {
-      const c = r.c, i = r.i;
-      return "<tr class='clickable' onclick='toggleVuln(" + i + ")'>" +
-      "<td id='vuln-arrow-" + i + "'>▸</td>" +
-      "<td class='mono'>" + esc(c.cve) + "</td>" +
-      "<td>" + (c.nvd_score != null ? c.nvd_score.toFixed(1) : "—") + "</td>" +
-      "<td>" + esc(c.nvd_severity || "—") + "</td>" +
-      "<td>" + lvlBadge(sevNum(c.urgency)) + "</td>" +
-      "<td>" + (c.kev ? "<span class='badge kev' title='CISA KEV: exploited in the wild'>KEV</span>" : "—") + "</td>" +
-      "<td>" + (c.fixed_version ? "<span class='badge fix'>" + esc(c.fixed_version) + "</span>" : "<span class='dim'>no</span>") + "</td>" +
-      "<td>" + c.agents.length + "</td>" +
-      "<td>" + c.packages.map((p) => esc(p.package) + "@" + esc(p.installed)).join(", ") + "</td></tr>" +
-      "<tr id='vuln-detail-" + i + "' class='hidden'><td></td><td colspan='8'>" +
-        "<table><tr><th>agent</th><th>package</th><th>installed</th><th>status</th></tr>" +
-        c.agents.map((ag) => "<tr>" + c.packages.map((p) =>
-          "<td class='mono'>" + esc(ag) + "</td><td class='mono'>" + esc(p.package) + "</td>" +
-          "<td class='mono'>" + esc(p.installed) + "</td><td>" + esc(p.status) + "</td>").join("") + "</tr>").join("") +
-        "</table></td></tr>";
-    });
+  /* --- fleet CVE table (appended below the glance section; re-renders in
+         place when the active-only toggle flips) --- */
+  view.innerHTML += "<div id='vuln-fleet'><p class='dim'>loading CVE hits…</p></div>";
   wire();
-  mountTable("vulns");
+  const renderFleet = async (onlyActive) => {
+    const box = $("#vuln-fleet");
+    if (!box) return;
+    box.innerHTML = "<p class='dim'>loading CVE hits…</p>";
+    let data;
+    try {
+      data = await api("/api/v1/cves/fleet_hits" + (onlyActive ? "?active=1" : ""));
+    } catch (e) {
+      box.innerHTML = "<div class='empty'>" + esc(e.message) + "</div>";
+      return;
+    }
+    const noInv = data.agents_no_inventory ?? [];
+    const cves = Array.isArray(data.cves) ? data.cves : [];
+    const head =
+      "<h2>Fleet CVE hits <span class='dim' style='font-size:13px'>(" + cves.length +
+      (onlyActive ? " active CVEs — no fix version in the feed yet" : " CVEs") +
+      ", suites: " + esc((data.suites || []).join(", ")) + ")</span></h2>" +
+      "<label style='display:inline-flex;gap:6px;align-items:center;margin:4px 0 8px'>" +
+      "<input type='checkbox' id='v-active'" + (onlyActive ? " checked" : "") + ">" +
+      " active only — hits the debsecan feed carries no fix version for yet</label>";
+    if (!cves.length) {
+      box.innerHTML = head + "<div class='empty'>" +
+        (onlyActive
+          ? "No active CVE hits — every match has a fix version in the feed."
+          : "No CVE hits across the fleet.") +
+        (noInv.length ? " (no inventory: " + esc(noInv.join(", ")) + ")" : "") + "</div>";
+      $("#v-active").onchange = (ev) => renderFleet(ev.target.checked);
+      return;
+    }
+    const rows = cves.map((c, i) => ({ c, i }));
+    box.innerHTML = head +
+      (noInv.length
+        ? "<p class='warn'>agents without inventory: " + esc(noInv.join(", ")) + "</p>" : "") +
+      sortableTable("vulns", [
+        { label: "", num: true, val: (r) => r.i },
+        { label: "CVE", val: (r) => r.c.cve },
+        { label: "CVSS", num: true, val: (r) => r.c.nvd_score },
+        { label: "severity", val: (r) => r.c.nvd_severity || "" },
+        { label: "urgency", num: true, val: (r) => sevNum(r.c.urgency) },
+        { label: "KEV", num: true, val: (r) => (r.c.kev ? 1 : 0) },
+        { label: "fix available?", num: true, val: (r) => (r.c.fixed_version ? 1 : 0) },
+        { label: "agents", num: true, val: (r) => r.c.agents.length },
+        { label: "packages", val: (r) => r.c.packages.map((p) => p.package).join(",") },
+      ], rows, (r) => {
+        const c = r.c, i = r.i;
+        return "<tr class='clickable' onclick='toggleVuln(" + i + ")'>" +
+        "<td id='vuln-arrow-" + i + "'>▸</td>" +
+        "<td class='mono'>" + esc(c.cve) + "</td>" +
+        "<td>" + (c.nvd_score != null ? c.nvd_score.toFixed(1) : "—") + "</td>" +
+        "<td>" + esc(c.nvd_severity || "—") + "</td>" +
+        "<td>" + lvlBadge(sevNum(c.urgency)) + "</td>" +
+        "<td>" + (c.kev ? "<span class='badge kev' title='CISA KEV: exploited in the wild'>KEV</span>" : "—") + "</td>" +
+        "<td>" + (c.fixed_version ? "<span class='badge fix'>" + esc(c.fixed_version) + "</span>" : "<span class='dim'>no</span>") + "</td>" +
+        "<td>" + c.agents.length + "</td>" +
+        "<td>" + c.packages.map((p) => esc(p.package) + "@" + esc(p.installed)).join(", ") + "</td></tr>" +
+        "<tr id='vuln-detail-" + i + "' class='hidden'><td></td><td colspan='8'>" +
+          "<table><tr><th>agent</th><th>package</th><th>installed</th><th>status</th></tr>" +
+          c.agents.map((ag) => "<tr>" + c.packages.map((p) =>
+            "<td class='mono'>" + esc(ag) + "</td><td class='mono'>" + esc(p.package) + "</td>" +
+            "<td class='mono'>" + esc(p.installed) + "</td><td>" + esc(p.status) + "</td>").join("") + "</tr>").join("") +
+          "</table></td></tr>";
+      });
+    $("#v-active").onchange = (ev) => renderFleet(ev.target.checked);
+    mountTable("vulns");
+  };
+  await renderFleet(false);
 }
 
 /* ------------------------------------------------- vuln glance + patch UI */
@@ -671,7 +688,7 @@ function patchStatusBadge(s) {
   return "<span class='dim'>never</span>";
 }
 
-function vulnChart(byDay, days) {
+function vulnChart(byDay, days, hasActive) {
   const W = 900, H = 220, PL = 46, PR = 12, PT = 12, PB = 26;
   const max = Math.max(1, ...days.map((k) => byDay[k].hits));
   const top = Math.max(10, Math.ceil((max * 1.05) / 10) * 10);
@@ -696,6 +713,9 @@ function vulnChart(byDay, days) {
     ["medium", "#58a6ff", "medium"],
     ["low", "#3fb950", "low"],
   ];
+  // Active-only series (hits with no fix version in the feed) once every
+  // plotted day carries the active_* snapshot values.
+  if (hasActive) series.push(["active_hits", "#f778ba", "active"]);
   const lines = series.map(([k, c]) =>
     "<path d='" + line(k) + "' fill='none' stroke='" + c + "' stroke-width='1.6'/>").join("");
   // A lone snapshot is a bare moveTo — nothing renders — so draw dots.
@@ -718,12 +738,26 @@ function vulnGlance(vs, pcfg, runs, hosts) {
   if (vs && vs.rows && vs.rows.length) {
     const byDay = {};
     for (const r of vs.rows) {
-      const d = byDay[r.day_ms] || (byDay[r.day_ms] = { hits: 0, critical: 0, high: 0, medium: 0, low: 0, kev: 0 });
+      const d = byDay[r.day_ms] || (byDay[r.day_ms] = {
+        hits: 0, critical: 0, high: 0, medium: 0, low: 0, kev: 0,
+        active_hits: 0, active_critical: 0, active_high: 0, active_medium: 0, active_low: 0,
+        active_known: false,
+      });
       d.hits += r.hits; d.critical += r.critical; d.high += r.high;
       d.medium += r.medium; d.low += r.low; d.kev += r.kev;
+      // active_* is NULL on rows written before the columns existed
+      if (r.active_hits != null) {
+        d.active_known = true;
+        d.active_hits += r.active_hits;
+        d.active_critical += r.active_critical ?? 0;
+        d.active_high += r.active_high ?? 0;
+        d.active_medium += r.active_medium ?? 0;
+        d.active_low += r.active_low ?? 0;
+      }
     }
     const days = Object.keys(byDay).map(Number).sort((a, b) => a - b);
     const last = byDay[days[days.length - 1]];
+    const allActive = days.every((k) => byDay[k].active_known);
     html += "<div class='cards'>" +
       card(last.hits, "vulnerable packages (fleet)") +
       card(last.critical, "critical") +
@@ -731,9 +765,12 @@ function vulnGlance(vs, pcfg, runs, hosts) {
       card(last.medium, "medium") +
       card(last.low, "low") +
       card(last.kev, "KEV hits") +
-      "</div>" + vulnChart(byDay, days) +
-      "<p class='dim'>daily fleet snapshots (debsecan match counts), last " + vs.days + " days" +
-      (days.length < 2 ? " — one snapshot so far" : "") + "</p>";
+      (last.active_known ? card(last.active_hits, "active hits (no fix yet)") : "") +
+      "</div>" + vulnChart(byDay, days, allActive) +
+      "<p class='dim'>daily fleet snapshots (debsecan match counts" +
+      (allActive ? ", total + active-only series" : "") + "), last " + vs.days + " days" +
+      (days.length < 2 ? " — one snapshot so far" : "") +
+      (allActive ? "" : " — the active-only series fills in once snapshots carry it (<code>sentinel-server backfill-vuln-stats</code>)") + "</p>";
   } else {
     html += "<div class='empty'>No vulnerability snapshots yet — the daily snapshot timer " +
       "writes the first one within 5 minutes of server start.</div>";

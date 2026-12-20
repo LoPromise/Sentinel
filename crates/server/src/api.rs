@@ -993,6 +993,14 @@ pub struct CvesQuery {
     pub suite: Option<Vec<String>>,
 }
 
+/// Query for /cves/fleet_hits: `active=1` narrows the rollup to hits that
+/// carry no fix version in the feed yet (open/undetermined).
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct FleetHitsQuery {
+    /// Show only active hits (no fix version in the feed yet)
+    pub active: Option<String>,
+}
+
 /// GET /api/v1/agent/bin — serve the agent binary sitting next to the server
 /// binary, so a new host can pull and enroll with nothing but curl. Public:
 /// the enrollment key is the secret, the binary is not.
@@ -2143,6 +2151,13 @@ struct VulnStatRow {
     medium: i64,
     low: i64,
     kev: i64,
+    /// Active-only series (hits with no fix version in the feed yet).
+    /// NULL on rows written before the columns existed.
+    active_hits: Option<i64>,
+    active_critical: Option<i64>,
+    active_high: Option<i64>,
+    active_medium: Option<i64>,
+    active_low: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -2179,7 +2194,9 @@ async fn stats_vulns(
     let rows: Vec<VulnStatRow> = conn
         .prepare(
             "SELECT v.day_ms, v.agent_id, COALESCE(a.hostname, v.agent_id),
-                    v.hits, v.critical, v.high, v.medium, v.low, v.kev
+                    v.hits, v.critical, v.high, v.medium, v.low, v.kev,
+                    v.active_hits, v.active_critical, v.active_high,
+                    v.active_medium, v.active_low
              FROM vuln_stats v LEFT JOIN agents a ON a.agent_id = v.agent_id
              WHERE v.day_ms >= ?1 ORDER BY v.day_ms ASC",
         )
@@ -2195,6 +2212,11 @@ async fn stats_vulns(
                     medium: r.get(6)?,
                     low: r.get(7)?,
                     kev: r.get(8)?,
+                    active_hits: r.get(9)?,
+                    active_critical: r.get(10)?,
+                    active_high: r.get(11)?,
+                    active_medium: r.get(12)?,
+                    active_low: r.get(13)?,
                 })
             })
             .map(|rows| rows.filter_map(Result::ok).collect())
@@ -2604,14 +2626,20 @@ async fn cves_refresh(
 /// Fleet-wide CVE view grouped per CVE: which agents/packages are affected
 /// and whether a fixed version exists ("fix available?" per §4.9 page 4).
 /// Reuses the same per-agent match cache as /cves/fleet, so repeated calls
-/// are cheap; only inventory changes force a re-match.
+/// are cheap; only inventory changes force a re-match. `active=1` narrows
+/// the rollup to hits the feed carries no fix version for yet (open /
+/// undetermined) — the "active CVEs" view of §4.4.
 #[utoipa::path(
  get,
  path = "/api/v1/cves/fleet_hits",
  tag = "cves",
+ params(FleetHitsQuery),
  responses((status = 200, description = "per-agent CVE hit rollup")),
 )]
-async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response {
+async fn cves_fleet_hits(
+    State(st): State<ApiState>,
+    Query(q): Query<FleetHitsQuery>,
+) -> axum::response::Response {
     let conn = match st.db.lock() {
         Ok(c) => c,
         Err(_) => {
@@ -2640,6 +2668,7 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
                 .into_response()
         }
     };
+    let active_only = q.active.as_deref().and_then(parse_bool_flag).unwrap_or(false);
     let suite_refs: Vec<&str> = suites.iter().map(|s| s.as_str()).collect();
 
     // cve -> {agents, packages, fixed_versions, urgency, max nvd score}
@@ -2676,6 +2705,9 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
             }
         };
         for h in hits {
+            if active_only && !advisory::is_active_hit(&h) {
+                continue;
+            }
             let g = groups.entry(h.cve.clone()).or_insert_with(|| {
                 serde_json::json!({
                 "cve": h.cve,
@@ -2761,9 +2793,10 @@ async fn cves_fleet_hits(State(st): State<ApiState>) -> axum::response::Response
     });
 
     Json(serde_json::json!({
-    "cves": cves,
-    "agents_no_inventory": agents_no_inventory,
-    "suites": suites,
+        "cves": cves,
+        "agents_no_inventory": agents_no_inventory,
+        "suites": suites,
+        "active": active_only,
     }))
     .into_response()
 }
