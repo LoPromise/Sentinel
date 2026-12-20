@@ -1155,6 +1155,9 @@ pub struct AlertRow {
     pub acked_by: String,
     pub suppressed_ms: Option<i64>,
     pub suppress_reason: String,
+    /// Hostname of the alerting agent (JOIN agents; falls back to agent_id
+    /// when the agent row is gone).
+    pub hostname: String,
 }
 
 /// Server-side filters for the alerts list (M5-2 web UI). All optional;
@@ -1185,18 +1188,19 @@ pub fn list_alerts_filtered(
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{s}%"));
     let mut stmt = conn.prepare(
-        "SELECT id, agent_id, rule_id, level, grp, description, mitre, payload,
-                count, first_seen_ms, last_seen_ms, acked_ms, acked_by, suppressed_ms, suppress_reason
-         FROM alerts
-         WHERE (?1 IS NULL OR agent_id = ?1)
-           AND (?2 IS NULL OR rule_id = ?2)
-           AND (?3 IS NULL OR level >= ?3)
-           AND (?4 IS NULL OR level <= ?4)
-           AND (?5 IS NULL OR last_seen_ms >= ?5)
-           AND (?6 IS NULL OR (acked_ms IS NOT NULL) = ?6)
-           AND (?7 IS NULL OR (suppressed_ms IS NOT NULL) = ?7)
-           AND (?8 IS NULL OR description LIKE ?8 OR agent_id LIKE ?8)
-         ORDER BY last_seen_ms DESC, id DESC LIMIT ?9",
+        "SELECT al.id, al.agent_id, al.rule_id, al.level, al.grp, al.description, al.mitre, al.payload,
+                al.count, al.first_seen_ms, al.last_seen_ms, al.acked_ms, al.acked_by, al.suppressed_ms, al.suppress_reason,
+                COALESCE(ag.hostname, al.agent_id) AS hostname
+         FROM alerts al LEFT JOIN agents ag ON ag.agent_id = al.agent_id
+         WHERE (?1 IS NULL OR al.agent_id = ?1)
+           AND (?2 IS NULL OR al.rule_id = ?2)
+           AND (?3 IS NULL OR al.level >= ?3)
+           AND (?4 IS NULL OR al.level <= ?4)
+           AND (?5 IS NULL OR al.last_seen_ms >= ?5)
+           AND (?6 IS NULL OR (al.acked_ms IS NOT NULL) = ?6)
+           AND (?7 IS NULL OR (al.suppressed_ms IS NOT NULL) = ?7)
+           AND (?8 IS NULL OR al.description LIKE ?8 OR al.agent_id LIKE ?8 OR ag.hostname LIKE ?8)
+         ORDER BY al.last_seen_ms DESC, al.id DESC LIMIT ?9",
     )?;
     let rows = stmt
         .query_map(
@@ -1231,6 +1235,7 @@ pub fn list_alerts_filtered(
                     acked_by: r.get(12)?,
                     suppressed_ms: r.get(13)?,
                     suppress_reason: r.get(14)?,
+                    hostname: r.get(15)?,
                 })
             },
         )?

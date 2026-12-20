@@ -333,12 +333,12 @@ function agentTable(agents) {
 
 function alertsTable(alerts, compact) {
   if (!alerts.length) return "<div class='empty'>No alerts.</div>";
-  return "<table><tr><th>time</th><th>agent</th><th>rule</th><th>lvl</th><th>description</th>" +
+  return "<table><tr><th>time</th><th>host</th><th>rule</th><th>lvl</th><th>description</th>" +
     (compact ? "" : "<th>state</th><th>×</th>") + "</tr>" +
     alerts.map((a) =>
       "<tr class='clickable' onclick=\"openAlert(" + a.id + ")\">" +
       "<td class='mono'>" + esc(fmtTime(a.last_seen_ms)) + "</td>" +
-      "<td class='mono'>" + esc(a.agent_id.slice(0, 13)) + "…</td>" +
+      "<td class='mono' title='" + esc(a.agent_id) + "'>" + esc(a.hostname || a.agent_id.slice(0, 13) + "…") + "</td>" +
       "<td>" + a.rule_id + "</td>" +
       "<td>" + lvlBadge(a.level) + "</td>" +
       "<td>" + esc(a.description) + (a.count > 1 ? " <span class='dim'>×" + a.count + "</span>" : "") + "</td>" +
@@ -360,7 +360,8 @@ async function openAlert(id) {
       "<button class='close' id='drawer-close'>✕ close</button>" +
       "<h2>Alert #" + a.id + "</h2>" +
       "<div class='kv'>" +
-        "<div class='k'>agent</div><div class='mono'>" + esc(a.agent_id) + "</div>" +
+        "<div class='k'>host</div><div class='mono'>" + esc(a.hostname || a.agent_id) +
+          (a.hostname && a.hostname !== a.agent_id ? " <span class='dim'>" + esc(a.agent_id.slice(0, 13)) + "…</span>" : "") + "</div>" +
         "<div class='k'>rule</div><div>" + a.rule_id + " (" + esc(a.group) + ")</div>" +
         "<div class='k'>level</div><div>" + lvlBadge(a.level) + "</div>" +
         "<div class='k'>description</div><div>" + esc(a.description) + "</div>" +
@@ -415,7 +416,7 @@ async function pageAlerts(view) {
   view.innerHTML =
     "<h1>Alerts</h1>" + descHtml("alerts") +
     "<div class='filters'>" +
-      "<label>search <input id='f-q' placeholder='description or agent' value='" + esc(get("q") || "") + "'></label>" +
+      "<label>search <input id='f-q' placeholder='description, agent or host' value='" + esc(get("q") || "") + "'></label>" +
       "<label>agent <input id='f-agent' value='" + esc(get("agent") || "") + "'></label>" +
       "<label>rule id <input id='f-rule' value='" + esc(get("rule_id") || "") + "' size='6'></label>" +
       "<label>min lvl <input id='f-lmin' value='" + esc(get("level_min") || "") + "' size='4'></label>" +
