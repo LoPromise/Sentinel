@@ -10,6 +10,7 @@ a { color: var(--blue); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .hidden { display: none !important; }
 .dim { color: var(--dim); }
+.pagedesc { color: var(--dim); font-size: 13.5px; margin: -8px 0 14px; max-width: 980px; }
 .err { color: var(--red); }
 .ok { color: var(--green); }
 .warn { color: var(--yellow); }

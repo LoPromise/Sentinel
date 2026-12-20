@@ -124,6 +124,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/patch/hosts", get(patch_hosts))
         .route("/api/v1/patch/hosts/{agent_id}", put(patch_host_put))
         .route("/api/v1/stats/vulns", get(stats_vulns))
+        .route(
+            "/api/v1/ui/settings",
+            get(ui_settings_get).put(ui_settings_put),
+        )
         // M5 auth (§4.9)
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/logout", post(auth_logout))
@@ -1801,6 +1805,60 @@ async fn patch_config_put(
     Json(out).into_response()
 }
 
+// --- UI settings (display preferences; currently: page descriptions) ---
+
+/// GET /api/v1/ui/settings — public: UI preferences (page descriptions on/off).
+#[utoipa::path(
+    get,
+    path = "/api/v1/ui/settings",
+    tag = "ui",
+    responses((status = 200, description = "UI settings")),
+)]
+async fn ui_settings_get(State(st): State<ApiState>) -> axum::response::Response {
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let descriptions = db::get_setting(&conn, "ui_desc").map_or(true, |v| v != "0");
+    drop(conn);
+    Json(serde_json::json!({ "descriptions": descriptions })).into_response()
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct UiSettingsReq {
+    pub descriptions: Option<bool>,
+}
+
+/// PUT /api/v1/ui/settings — admin: switch the per-page descriptions on/off.
+#[utoipa::path(
+    put,
+    path = "/api/v1/ui/settings",
+    tag = "ui",
+    request_body = UiSettingsReq,
+    responses((status = 200, description = "updated UI settings"), (status = 403, description = "admin role required")),
+)]
+async fn ui_settings_put(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Json(req): Json<UiSettingsReq>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let current = db::get_setting(&conn, "ui_desc").map_or(true, |v| v != "0");
+    let descriptions = req.descriptions.unwrap_or(current);
+    if let Err(e) = db::set_setting(&conn, "ui_desc", if descriptions { "1" } else { "0" }) {
+        warn!("ui settings write failed: {e}");
+        return db_err();
+    }
+    drop(conn);
+    Json(serde_json::json!({ "descriptions": descriptions })).into_response()
+}
+
 #[derive(Serialize)]
 struct PatchRunRow {
     request_id: String,
@@ -2914,6 +2972,7 @@ async fn docs_html() -> axum::response::Response {
  (name = "malware", description = "YARA/ClamAV scan results"),
  (name = "active_response", description = "push scripts to live agents + execution log"),
  (name = "patch", description = "scheduled apt auto-patch: config, run history, on-demand trigger"),
+ (name = "ui", description = "server UI preferences"),
  (name = "enrollment", description = "agent enrollment and enrollment keys"),
  (name = "auth", description = "session login/logout/me"),
  (name = "rules", description = "loaded decoder/rule sets"),
@@ -2933,6 +2992,7 @@ async fn docs_html() -> axum::response::Response {
  auth_login, auth_logout, auth_me, auth_password,
  users_list, users_create, users_delete, users_set_password,
  patch_config_get, patch_config_put, patch_runs, patch_run, patch_hosts, patch_host_put, stats_vulns,
+ ui_settings_get, ui_settings_put,
  openapi_json, docs_html
  ),
  components(schemas(
@@ -2948,7 +3008,8 @@ async fn docs_html() -> axum::response::Response {
  PatchConfig,
  PatchConfigReq,
  PatchRunReq,
- PatchHostReq
+ PatchHostReq,
+ UiSettingsReq
  ))
 )]
 pub struct ApiDoc;

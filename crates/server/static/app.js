@@ -26,9 +26,30 @@ const state = {
   me: null,          // {authenticated, auth_enabled, username, role}
   ws: null,
   alertsCache: [],   // last fetched alerts (for drawer)
+  uiDesc: true,      // page descriptions on (Settings toggle; server-side pref)
 };
 
 const isAdmin = () => !state.me || !state.me.auth_enabled || state.me.role === "admin";
+
+/* -------------------------------------------------- page descriptions */
+
+// One-line help per nav page, shown under the h1 unless switched off in
+// Settings (server-side preference, GET/PUT /api/v1/ui/settings).
+const PAGE_DESC = {
+  dashboard: "Fleet at a glance — online agents, alert and event counts, the vuln trend and the most recent alerts. The page to open first.",
+  alerts: "Everything the rule engine fired: severity, dedup state, and ack/suppress actions per alert. Filter by agent, rule, level or free text.",
+  agents: "All enrolled agents with OS, last-seen and CVE hits. Click an agent for its events, inventory, CVE list and patch history.",
+  vulns: "CVE exposure per host (debsecan + NVD), the auto-patch schedule with per-host intervals, and the run history of scheduled patches.",
+  rules: "The loaded decoders and rules — what Sentinel matches against events, with MITRE mappings and dedup windows. Read-only; edit the rules file on the server.",
+  sca: "Security Configuration Assessment: CIS-style hardening checks scored per agent. Policies live in policies/ on the server and are pushed to agents on connect.",
+  ar: "Active Response: push block/unblock and script commands to live agents; the log shows which command ran on which host.",
+  users: "Login accounts and roles — admins mutate, viewers read only. Your own password change lives here too.",
+  settings: "Server health, auth status, enrollment keys with one-shot enroll commands, and feed refresh info.",
+};
+function descHtml(page) {
+  if (!state.uiDesc || !PAGE_DESC[page]) return "";
+  return "<p class='pagedesc'>" + esc(PAGE_DESC[page]) + "</p>";
+}
 
 /* ------------------------------------------------------------------ API */
 
@@ -258,7 +279,7 @@ async function pageDashboard(view) {
   const unacked = alerts.filter((a) => !a.acked_ms).length;
 
   view.innerHTML =
-    "<h1>Dashboard</h1>" +
+    "<h1>Dashboard</h1>" + descHtml("dashboard") +
     "<div class='cards'>" +
       card(online + " / " + agents.length, "agents online", "stat-agents") +
       card(stats.alerts, "alerts total", "stat-alerts") +
@@ -392,7 +413,7 @@ async function pageAlerts(view) {
   const alerts = await api("/api/v1/alerts" + (qs.length ? "?" + qs.join("&") : ""));
 
   view.innerHTML =
-    "<h1>Alerts</h1>" +
+    "<h1>Alerts</h1>" + descHtml("alerts") +
     "<div class='filters'>" +
       "<label>search <input id='f-q' placeholder='description or agent' value='" + esc(get("q") || "") + "'></label>" +
       "<label>agent <input id='f-agent' value='" + esc(get("agent") || "") + "'></label>" +
@@ -434,10 +455,10 @@ async function pageAgents(view) {
   const fleetRows = Array.isArray(fleet) ? fleet : (fleet.agents ?? []);
   for (const f of fleetRows) hits[f.agent_id] = Array.isArray(f.cve_hits) ? f.cve_hits.length : f.cve_hits;
   if (!agents.length) {
-    view.innerHTML = "<h1>Agents</h1><div class='empty'>No agents enrolled yet.</div>";
+    view.innerHTML = "<h1>Agents</h1>" + descHtml("agents") + "<div class='empty'>No agents enrolled yet.</div>";
     return;
   }
-  view.innerHTML = "<h1>Agents</h1>" +
+  view.innerHTML = "<h1>Agents</h1>" + descHtml("agents") +
     sortableTable("agents", [
       { label: "", num: true, val: (a) => (a.last_seen_ms && Date.now() - a.last_seen_ms < 120000 ? 1 : 0) },
       { label: "agent", val: (a) => a.agent_id },
@@ -556,7 +577,7 @@ async function pageVulns(view) {
     "<h1>Vulnerabilities" +
     (isAdmin() ? " <button id='v-refresh' style='float:right'>refresh feeds</button>" : "") +
     (extra ? " <span class='dim' style='font-size:13px'>" + extra + "</span>" : "") +
-    "</h1>";
+    "</h1>" + descHtml("vulns");
   const wire = () => {
     const b = $("#v-refresh");
     if (!b) return;
@@ -824,7 +845,7 @@ async function pageRules(view) {
   const rules = data.rules || [];
   const decoders = data.decoders || [];
   view.innerHTML =
-    "<h1>Rules &amp; Decoders <span class='dim' style='font-size:13px'>(read-only in v1 — edit the rules file on the server)</span></h1>" +
+    "<h1>Rules &amp; Decoders <span class='dim' style='font-size:13px'>(read-only in v1 — edit the rules file on the server)</span></h1>" + descHtml("rules") +
     "<h2>Rules (" + rules.length + ")</h2>" +
     "<table><tr><th>id</th><th>level</th><th>group</th><th>description</th><th>MITRE</th><th>dedup</th></tr>" +
     (rules.length ? rules.map((r) =>
@@ -847,7 +868,7 @@ async function pageRules(view) {
 async function pageSca(view) {
   setActiveNav("sca");
   const rows = await api("/api/v1/sca");
-  view.innerHTML = "<h1>Policies / SCA</h1>" +
+  view.innerHTML = "<h1>Policies / SCA</h1>" + descHtml("sca") +
     (rows.length
       ? "<table><tr><th>agent</th><th>policy</th><th>score</th><th>checks</th><th>last run</th>" +
         (isAdmin() ? "<th></th>" : "") + "</tr>" +
@@ -891,7 +912,7 @@ async function pageAR(view) {
   ]);
   const can = isAdmin();
   view.innerHTML =
-    "<h1>Active Response</h1>" +
+    "<h1>Active Response</h1>" + descHtml("ar") +
     (can
       ? "<div class='filters'>" +
           "<label>agent <select id='ar-agent'>" +
@@ -966,7 +987,7 @@ async function pageUsers(view) {
   }
 
   view.innerHTML =
-    "<h1>Users</h1>" + top +
+    "<h1>Users</h1>" + descHtml("users") + top +
     "<h2>Change my password</h2>" +
     "<div class='filters'>" +
       "<label>current <input id='p-cur' type='password'></label>" +
@@ -1058,6 +1079,7 @@ async function pageSettings(view) {
 
   view.innerHTML =
     "<h1>Settings</h1>" +
+    descHtml("settings") +
     "<div class='cards'>" +
       card(health.ok ? "ok" : "degraded", "health") +
       card(stats.agents, "agents") +
@@ -1070,6 +1092,10 @@ async function pageSettings(view) {
         "<button id='s-logout'>Log out</button></p>"
       : "<p class='warn'>Authentication is DISABLED. To enable: run <code class='mono'>sentinel-server hash-password</code>, " +
         "put the argon2id hashes into <code>[auth]</code> in the config, restart, then log in.</p>") +
+    "<h2>Display</h2>" +
+    "<label style='display:inline-flex;gap:8px;align-items:center'>" +
+      "<input type='checkbox' id='s-desc'" + (state.uiDesc ? " checked" : "") + (isAdmin() ? "" : " disabled") + ">" +
+      " Page descriptions — switch off for the quick view (no per-page help text)</label>" +
     "<h2>Feeds</h2>" +
     "<p class='dim'>CVE matching uses debsecan feeds stored server-side. Refresh with " +
     "<code class='mono'>sentinel-server refresh-feeds</code> (or the CLI equivalent); NVD scores enrich matches when a key is configured.</p>" +
@@ -1124,6 +1150,14 @@ async function pageSettings(view) {
       };
     });
   }
+  const sd = $("#s-desc");
+  if (sd && isAdmin()) sd.onchange = async (e) => {
+    try {
+      await api("/api/v1/ui/settings", { method: "PUT", body: { descriptions: e.target.checked } });
+      state.uiDesc = e.target.checked;
+      loadView();
+    } catch (err) { alert(err.message); loadView(); }
+  };
   const so = $("#s-logout");
   if (so) so.onclick = logout;
 }
@@ -1146,6 +1180,10 @@ async function boot() {
   renderUserChip();
   renderAuthBanner();
   connectWS();
+  try {
+    const s = await api("/api/v1/ui/settings");
+    state.uiDesc = !s || s.descriptions !== false;
+  } catch { /* default on */ }
   loadView();
 }
 
