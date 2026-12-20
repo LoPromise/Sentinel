@@ -909,12 +909,12 @@ async function pageSca(view) {
   const rows = await api("/api/v1/sca");
   view.innerHTML = "<h1>Policies / SCA</h1>" + descHtml("sca") +
     (rows.length
-      ? "<table><tr><th>agent</th><th>policy</th><th>score</th><th>checks</th><th>last run</th>" +
+      ? "<table><tr><th>host</th><th>policy</th><th>score</th><th>checks</th><th>last run</th>" +
         (isAdmin() ? "<th></th>" : "") + "</tr>" +
         rows.map((r) => {
           const pct = r.checks ? Math.round((r.passed / r.checks) * 100) : 0;
           return "<tr class='clickable' onclick=\"location.hash='#/sca/" + encodeURIComponent(r.agent_id) + "'\">" +
-            "<td class='mono'>" + esc(r.agent_id.slice(0, 13)) + "…</td>" +
+            "<td class='mono' title='" + esc(r.agent_id) + "'>" + esc(r.hostname || r.agent_id.slice(0, 13) + "…") + "</td>" +
             "<td>" + esc(r.policy_id) + "</td>" +
             "<td>" + (pct >= 90 ? "<span class='ok'>" : pct >= 60 ? "<span class='warn'>" : "<span class='err'>") +
               pct + "%</span></td>" +
@@ -929,8 +929,14 @@ async function pageSca(view) {
 
 async function pageScaDetail(view, id) {
   setActiveNav("sca");
-  const rows = await api("/api/v1/sca/" + encodeURIComponent(id));
-  view.innerHTML = "<h1>SCA — " + esc(id) + " <a class='dim' style='font-size:12px' href='#/sca'>← policies</a></h1>" +
+  const [rows, agents] = await Promise.all([
+    api("/api/v1/sca/" + encodeURIComponent(id)),
+    api("/api/v1/agents").catch(() => []),
+  ]);
+  const host = (agents.find((a) => a.agent_id === id) || {}).hostname || id;
+  view.innerHTML = "<h1>SCA — " + esc(host) +
+    (host !== id ? " <span class='dim mono' style='font-size:12px'>" + esc(id.slice(0, 13)) + "…</span>" : "") +
+    " <a class='dim' style='font-size:12px' href='#/sca'>← policies</a></h1>" +
     (rows.length
       ? "<table><tr><th>policy</th><th>check</th><th>result</th><th>exit</th><th>output</th></tr>" +
         rows.map((s) =>

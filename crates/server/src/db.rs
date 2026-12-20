@@ -1724,14 +1724,19 @@ pub struct ScaSummary {
     pub checks: i64,
     pub passed: i64,
     pub last_ts_ms: i64,
+    /// Hostname of the agent (JOIN agents; falls back to agent_id when the
+    /// agent row is gone).
+    pub hostname: String,
 }
 
 /// Per (agent, policy) rollup of the latest SCA results (M4).
 pub fn sca_summary(conn: &Connection) -> Result<Vec<ScaSummary>> {
     let mut stmt = conn.prepare(
-        "SELECT agent_id, policy_id, COUNT(*), COALESCE(SUM(passed), 0), MAX(ts_ms)
-         FROM sca_results GROUP BY agent_id, policy_id
-         ORDER BY agent_id, policy_id",
+        "SELECT s.agent_id, s.policy_id, COUNT(*), COALESCE(SUM(s.passed), 0), MAX(s.ts_ms),
+                COALESCE(MAX(ag.hostname), s.agent_id)
+         FROM sca_results s LEFT JOIN agents ag ON ag.agent_id = s.agent_id
+         GROUP BY s.agent_id, s.policy_id
+         ORDER BY s.agent_id, s.policy_id",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -1741,6 +1746,7 @@ pub fn sca_summary(conn: &Connection) -> Result<Vec<ScaSummary>> {
                 checks: r.get(2)?,
                 passed: r.get(3)?,
                 last_ts_ms: r.get(4)?,
+                hostname: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
