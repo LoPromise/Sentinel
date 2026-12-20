@@ -2718,6 +2718,7 @@ async fn cves_fleet_hits(
                 "kev": false,
                 "agents": [],
                 "packages": [],
+                "hits": [],
                 })
             });
             // Exploited-in-the-wild flag (CISA KEV catalog join).
@@ -2754,6 +2755,20 @@ async fn cves_fleet_hits(
             });
             if !pkgs.contains(&entry) {
                 pkgs.push(entry);
+            }
+            // Per-hit detail rows: host + package + status, properly paired
+            // (the old detail view zipped agents × packages — a cross
+            // product that paired every agent with every package).
+            let hit_arr = g["hits"].as_array_mut().unwrap();
+            let hit = serde_json::json!({
+            "agent_id": a.agent_id,
+            "hostname": a.hostname,
+            "package": h.binary_pkg,
+            "installed": h.installed,
+            "status": h.status,
+            });
+            if !hit_arr.contains(&hit) {
+                hit_arr.push(hit);
             }
         }
     }

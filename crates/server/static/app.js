@@ -666,10 +666,11 @@ async function pageVulns(view) {
         "<td>" + c.agents.length + "</td>" +
         "<td>" + c.packages.map((p) => esc(p.package) + "@" + esc(p.installed)).join(", ") + "</td></tr>" +
         "<tr id='vuln-detail-" + i + "' class='hidden'><td></td><td colspan='8'>" +
-          "<table><tr><th>agent</th><th>package</th><th>installed</th><th>status</th></tr>" +
-          c.agents.map((ag) => "<tr>" + c.packages.map((p) =>
-            "<td class='mono'>" + esc(ag) + "</td><td class='mono'>" + esc(p.package) + "</td>" +
-            "<td class='mono'>" + esc(p.installed) + "</td><td>" + esc(p.status) + "</td>").join("") + "</tr>").join("") +
+          "<table><tr><th>host</th><th>package</th><th>installed</th><th>status</th></tr>" +
+          (c.hits || []).map((h) =>
+            "<tr><td title='" + esc(h.agent_id) + "'>" + esc(h.hostname || h.agent_id) + "</td>" +
+            "<td class='mono'>" + esc(h.package) + "</td>" +
+            "<td class='mono'>" + esc(h.installed) + "</td><td>" + esc(h.status) + "</td></tr>").join("") +
           "</table></td></tr>";
       });
     $("#v-active").onchange = (ev) => renderFleet(ev.target.checked);
