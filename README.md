@@ -4,14 +4,14 @@ A lightweight host intrusion detection system for Debian-based fleets, in
 pure Rust. Two static binaries — a server and an agent — plus SQLite. No
 JVM, no Elasticsearch/OpenSearch, no indexer cluster, no LLMs.
 
-**Inspired by Wazuh, not a replacement.** Same job: agents ship logs and
-telemetry, the server decodes, rules, alerts, and matches CVEs — plus SCA,
-auto-patching, active response, and a web UI. But it is a deliberately
-simplified, ram-cut-down version for homelab and small fleets: one server
-binary, one agent binary, one SQLite file, and a config you can read in a
-sitting. Wazuh's indexer/cluster/manager hierarchy stays home. See
-[`docs/src/migration-from-wazuh.md`](docs/src/migration-from-wazuh.md) for the
-concept map and what is intentionally left out.
+**Small scope, on purpose.** Sentinel is aimed at small self-hosters who
+want security monitoring and peace of mind without the operational
+weight: one server binary, one agent binary, one SQLite file, and a
+config you can read in a sitting. It started as a rewrite of Wazuh's
+manager/agent model — chasing Wazuh's fairly high RAM usage — and the
+good ideas stayed (decoders + rules, agent/server split, debsecan
+matching), while the heavy parts stayed home (Elasticsearch indexer,
+cluster, manager hierarchy, agentless scanning).
 
 Full design doc: [`../PLAN.md`](../PLAN.md). Generated docs site:
 [`docs/`](docs/) (mdBook — see [Documentation](#documentation)).
@@ -357,5 +357,5 @@ Source pages live in `docs/src/`, navigation in `docs/src/SUMMARY.md`.
 Existing pages: introduction, architecture, install, configuration,
 agents & endpoint collection, rules & decoders, detection pipeline,
 vulnerability feeds, SCA, auto-patching, active response, malware scans,
-web UI, API reference, operations, testing, Wazuh migration, support
+web UI, API reference, operations, testing, support
 matrix.

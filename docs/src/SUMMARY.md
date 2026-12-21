@@ -36,6 +36,5 @@
 
 # Reference
 
-- [Migrating from Wazuh](./migration-from-wazuh.md)
 - [Support Matrix](./support-matrix.md)
 - [About These Docs](./docs.md)

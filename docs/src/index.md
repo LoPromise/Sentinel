@@ -1,19 +1,18 @@
 # Introduction
 
-Sentinel is a lightweight host intrusion detection system for
-Debian-based fleets, written in pure Rust. Two static binaries — a server
-and an agent — plus one SQLite file. No JVM, no Elasticsearch/OpenSearch,
-no indexer cluster, no LLMs.
+Sentinel is a lightweight host intrusion detection system for small
+self-hosters and Debian-based fleets, written in pure Rust. Two static
+binaries — a server and an agent — plus one SQLite file. No JVM, no
+Elasticsearch/OpenSearch, no indexer cluster, no LLMs.
 
-## Wazuh-inspired, not a Wazuh replacement
+## Where it came from
 
-Sentinel does the same job Wazuh does: agents ship logs and telemetry, the
-server decodes them, fires rules, raises alerts, matches CVEs — and on top
-of that it does SCA, auto-patching, active response, and a web UI.
-
-It is **not meant as a replacement** for Wazuh in large or multi-tenant
-deployments. It is a deliberately simplified, ram-cut-down version for
-homelab and small fleets:
+Sentinel started as a rewrite of Wazuh's manager/agent model, targeting
+Wazuh's fairly high RAM usage. It is now aimed primarily at small
+self-hosters who want security monitoring and peace of mind: the same
+core job — agents ship logs and telemetry, the server decodes them,
+fires rules, raises alerts, matches CVEs — plus SCA, auto-patching,
+active response, and a web UI, at a fraction of the operational weight.
 
 | Wazuh                                   | Sentinel                          |
 |-----------------------------------------|-----------------------------------|
@@ -23,8 +22,8 @@ homelab and small fleets:
 | agentd + rootcheck + syscollector + …   | one small agent binary            |
 | RBAC, multi-user, multi-domain          | admin/viewer roles, one fleet     |
 
-The concept map and the full "intentionally not included" list live in
-[Migrating from Wazuh](./migration-from-wazuh.md).
+The heavy parts — the Elasticsearch stack, clustering, agentless
+scanning, the integration ecosystem — stay home.
 
 ## Feature tour
 
