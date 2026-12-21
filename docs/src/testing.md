@@ -44,12 +44,3 @@ Self-contained PKI/config/workdir per run (no cleanup surprises):
 | `scripts/dhat-leak.sh` | 50 agents × 3 churn rounds + heap dump |
 | `scripts/dhat-analyze.py` | dhat-heap.json analysis |
 | `scripts/soak.sh` | retention soak orchestrator + mTLS load generator (`soak-load.py`); hourly stats.csv, watchdog, resume; `kill -TERM` = clean stop + report |
-
-
-## Results snapshot
-
-- Agent-port pentest: 40/40 PASS (findings F1–F6 fixed: AR audit-row
-  forgery, forwarder leak, clean-shutdown deadlock).
-- dhat: 0.1 MiB live of 590 MiB churned — no leaks.
-- Soak 68.6 h: 4.2M events, 101k alerts, RSS 38–54 MB flat, WAL ≤ 4.7
-  MiB; caught + fixed the WAL-checkpoint SQLITE_LOCKED bug.
