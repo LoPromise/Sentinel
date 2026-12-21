@@ -8,10 +8,9 @@ JVM, no Elasticsearch/OpenSearch, no indexer cluster, no LLMs.
 want security monitoring and peace of mind without the operational
 weight: one server binary, one agent binary, one SQLite file, and a
 config you can read in a sitting. It started as a rewrite of Wazuh's
-manager/agent model — chasing Wazuh's fairly high RAM usage — and the
-good ideas stayed (decoders + rules, agent/server split, debsecan
-matching), while the heavy parts stayed home (Elasticsearch indexer,
-cluster, manager hierarchy, agentless scanning).
+manager/agent model, targeting Wazuh's fairly high RAM usage; the result
+kept the decoders/rules pipeline, the agent/server split, and debsecan
+matching, at a small fraction of the footprint.
 
 Full design doc: [`../PLAN.md`](../PLAN.md). Generated docs site:
 [`docs/`](docs/) (mdBook — see [Documentation](#documentation)).

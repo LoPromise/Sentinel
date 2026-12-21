@@ -14,17 +14,6 @@ core job — agents ship logs and telemetry, the server decodes them,
 fires rules, raises alerts, matches CVEs — plus SCA, auto-patching,
 active response, and a web UI, at a fraction of the operational weight.
 
-| Wazuh                                   | Sentinel                          |
-|-----------------------------------------|-----------------------------------|
-| manager + indexer cluster + dashboards  | one server binary                 |
-| JVM + Elasticsearch/OpenSearch          | SQLite (WAL)                      |
-| Python analysis daemons + decoder XML   | Rust decoders/rules in TOML       |
-| agentd + rootcheck + syscollector + …   | one small agent binary            |
-| RBAC, multi-user, multi-domain          | admin/viewer roles, one fleet     |
-
-The heavy parts — the Elasticsearch stack, clustering, agentless
-scanning, the integration ecosystem — stay home.
-
 ## Feature tour
 
 **Detection pipeline** — the agent tails log files (or follows journald)
