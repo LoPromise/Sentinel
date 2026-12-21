@@ -1,5 +1,6 @@
 target/
 data/
+docs/book/
 *.pem
 fuzz/artifacts/
 fuzz/corpus/

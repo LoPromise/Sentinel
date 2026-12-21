@@ -1,0 +1,19 @@
+[book]
+title = "Sentinel"
+description = "A lightweight Wazuh-inspired HIDS for Debian-based fleets"
+authors = ["Markus"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+# Set once the repo has a remote, e.g.:
+# git-repository-url = "https://github.com/<user>/sentinel"
+
+[output.html.search]
+limit-results = 20

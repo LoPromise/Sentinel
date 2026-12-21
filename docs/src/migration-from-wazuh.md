@@ -55,7 +55,7 @@ can actually run on a fanless box.
 1. Install `sentinel-server` on the (new or existing) server host; configure
    auth; start it.
 2. Port detection content: translate your Wazuh rules/decoders into the TOML
-   formats (see `docs/rule-authoring.md`). The default starter pack covers
+   formats (see `docs/src/rule-authoring.md`). The default starter pack covers
    SSH/sudo auth failures, privilege escalation and basic integrity events —
    start from it and add what you actually use.
 3. Install `sentinel-agent` on each monitored host and enroll.
