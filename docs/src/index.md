@@ -41,12 +41,11 @@ and dual-audited (server request log + agent audit file).
 
 **3. Explainable.** Everything a responder needs should be readable by
 one person: TOML configs with named keys, TOML rules and decoders, YAML
-SCA policies, one SQLite file you can open with `sqlite3`, and a data
-flow you can trace end to end (decoder → rule → alert; inventory →
-debsecan match → CVE row). CVE matching is a faithful port of debsecan,
-auditable against the original. Rule conditions are regex/exact/exists,
-and there is no hot reload: a rule set is validated at startup or
-rejected, so a bad rule set can't wedge a running server.
+SCA policies, and a data flow you can trace end to end (decoder → rule →
+alert; inventory → debsecan match → CVE row). CVE matching is a faithful
+port of debsecan, auditable against the original. Rule conditions are
+regex/exact/exists, and there is no hot reload: a rule set is validated
+at startup or rejected, so a bad rule set can't wedge a running server.
 
 ## Feature tour
 
