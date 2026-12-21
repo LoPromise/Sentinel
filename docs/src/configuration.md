@@ -11,7 +11,7 @@ commands (`backfill-vuln-stats`, `cves`, …) work without one.
 data_dir = "/opt/sentinel/data"      # sentinel.db + pki/ live here
 agent_listen = "0.0.0.0:8443"        # mTLS listener for agents
 api_listen = "0.0.0.0:9443"          # HTTPS listener for API + web UI
-server_names = ["BlackNas", "localhost", "192.168.117.13"]
+server_names = ["sentinel.example.lan", "192.0.2.10"]
 ```
 
 | Key | Meaning |

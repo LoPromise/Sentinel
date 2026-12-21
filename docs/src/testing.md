@@ -45,7 +45,7 @@ Self-contained PKI/config/workdir per run (no cleanup surprises):
 | `scripts/dhat-analyze.py` | dhat-heap.json analysis |
 | `scripts/soak.sh` | retention soak orchestrator + mTLS load generator (`soak-load.py`); hourly stats.csv, watchdog, resume; `kill -TERM` = clean stop + report |
 
-Long tests run on the efficient machine (BlackNas), not the dev box.
+Long tests (soak, dhat, load) run on a dedicated machine, not the dev box.
 
 ## Results snapshot
 

@@ -148,7 +148,7 @@ Agent CLI: `enroll` (writes identity + config) and `run`.
 data_dir = "/opt/sentinel/data"      # sentinel.db + pki/ live here
 agent_listen = "0.0.0.0:8443"        # mTLS listener for agents
 api_listen = "0.0.0.0:9443"          # HTTPS listener for API + web UI
-server_names = ["BlackNas", "localhost", "192.168.117.13"]  # server cert SANs
+server_names = ["sentinel.example.lan", "192.0.2.10"]  # server cert SANs
 
 [auth]
 admin_password_hash = "$argon2id$..."   # hash-password output; none = open API (first-run)
@@ -317,7 +317,7 @@ Hardening gates (M6):
     scripts/dhat-analyze.py        # dhat-heap.json analysis
     scripts/soak.sh                # retention soak orchestrator + mTLS load generator
 
-Long tests run on the efficient machine (BlackNas), not the dev box.
+Long tests (soak, dhat, load) run on a dedicated machine, not the dev box.
 
 ## Hardening results (M6)
 
