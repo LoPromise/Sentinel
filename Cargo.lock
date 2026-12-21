@@ -2874,6 +2874,7 @@ dependencies = [
  "x509-parser",
  "yara",
  "yara-x",
+ "zip",
 ]
 
 [[package]]

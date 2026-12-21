@@ -25,12 +25,40 @@ The fleet runs musl static binaries, rotated in place with a health check:
 `sentinel-server.service` (`ExecStart=/opt/sentinel/bin/sentinel-server
 run --config server.toml`); agents run as `sentinel-agent.service`.
 
-## Backup
+## Backup & restore (DR)
 
-    sentinel-server backup /var/backups/sentinel-$(date +%F).db --data-dir /opt/sentinel/data
+    sentinel-server backup /var/backups/sentinel-$(date +%F).zip --data-dir /opt/sentinel/data
 
-`VACUUM INTO` — safe against the running server (no WAL sidecar, no lock
-issues), compacted. Destination must not exist yet.
+One zip with everything a restore needs:
+
+    manifest.json   created timestamp, version, agent count, db size
+    sentinel.db     VACUUM INTO snapshot — consistent while the server runs
+    pki/            CA cert+key and server cert+key
+    server.toml     the config the backup was taken with, when known
+
+The PKI rides along because the DB alone isn't enough: agent certs chain to
+the server CA, so restoring the DB on a fresh host without the CA orphans
+every agent cert and the fleet re-enrolls by hand. Bundle both and the
+agents reconnect as-is. The destination must not exist; safe against the
+running server.
+
+### Restore
+
+    sentinel-server restore /var/backups/sentinel-2026-12-21.zip --data-dir /opt/sentinel/data
+
+Writes `sentinel.db` + `pki/` into the data dir (keys 0600) and the
+bundle's `server.toml` when the target has none. Refuses to overwrite an
+existing DB or PKI unless `--force`; stale `-wal`/`-shm` sidecars are
+removed. Then start the server — the agents reconnect with their existing
+identities, no re-enrollment:
+
+    systemctl start sentinel-server
+
+Rehearse the whole cycle (enroll → backup → restore into a fresh instance
+→ same agent reconnects without re-enrolling) with
+`scripts/backup-restore-test.sh`. A bundle without `pki/` (a legacy
+DB-only snapshot) restores with a loud warning instead: the agents would
+need re-enrolling.
 
 ## Retention
 

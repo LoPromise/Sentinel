@@ -53,6 +53,10 @@ tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 ureq = "3.1"
 uuid = { version = "1.29.3", features = ["v4"] }
+# M12 DR bundles: zip container for backup/restore. Same feature set
+# yara-x already pulls (deflate via flate2's zlib-rs backend — pure Rust,
+# no C, musl-safe), so nothing new enters the tree.
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 x509-parser = "0.18.1"
 yara-x = "1.25.0"
 # G3: libyara fallback engine (feature-gated). `vendored` builds libyara

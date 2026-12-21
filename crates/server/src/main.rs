@@ -8,6 +8,7 @@ mod agent_port;
 mod anomaly;
 mod api;
 mod auth;
+mod backup;
 mod certs;
 mod config;
 mod db;
@@ -236,16 +237,34 @@ enum Cmd {
     /// [auth] section. Reads the password from a TTY prompt, or from stdin
     /// when piped (`printf '%s' "$pw" | sentinel-server hash-password`).
     HashPassword,
-    /// Snapshot the events DB to a new file (SQLite VACUUM INTO): safe
-    /// against a running server, compacted, no WAL sidecar. The
-    /// destination must not exist yet.
+    /// M12 DR bundle: one zip with everything a restore needs — a
+    /// VACUUM INTO snapshot of the DB, `data/pki/` (CA + server certs and
+    /// keys), and the config when known. Without the PKI a restored DB
+    /// orphans every agent cert and the fleet has to re-enroll by hand.
+    /// Safe against a running server; the destination must not exist.
     Backup {
-        /// Destination file, e.g. /var/backups/sentinel-$(date +%F).db
+        /// Destination zip, e.g. /var/backups/sentinel-$(date +%F).zip
         dest: PathBuf,
         #[arg(short, long)]
         config: Option<PathBuf>,
         #[arg(long)]
         data_dir: Option<PathBuf>,
+    },
+    /// M12: restore a backup bundle into a data dir (`sentinel.db` +
+    /// `pki/` + the bundle's config when the target has none). Restoring
+    /// the PKI with the DB is what keeps the fleet: agent certs chain to
+    /// the same CA, so agents reconnect without re-enrolling. Refuses to
+    /// overwrite an existing DB or PKI unless `--force`.
+    Restore {
+        /// Backup bundle, e.g. /var/backups/sentinel-2026-12-21.zip
+        zip: PathBuf,
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Overwrite an existing sentinel.db / pki/ in the target
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -343,6 +362,12 @@ async fn main() -> Result<()> {
             config,
             data_dir,
         } => backup_cmd(dest, config, data_dir),
+        Cmd::Restore {
+            zip,
+            config,
+            data_dir,
+            force,
+        } => restore_cmd(zip, config, data_dir, force),
     }
 }
 
@@ -926,16 +951,67 @@ async fn run(
     Ok(())
 }
 
-/// M7 ops: compact online snapshot of the events DB (SQLite VACUUM INTO).
-/// Works while the server runs — the source is opened as a second
-/// connection and the snapshot is transactionally consistent.
+/// M12 ops: DR bundle — VACUUM INTO snapshot + `data/pki/` + the config
+/// when known, in one zip. Works while the server runs: the snapshot is a
+/// second connection and transactionally consistent.
 fn backup_cmd(dest: PathBuf, config: Option<PathBuf>, data_dir: Option<PathBuf>) -> Result<()> {
-    let cfg = load_config(config, data_dir, None, None)?;
-    let src = cfg.data_dir.join("sentinel.db");
-    db::backup(&src, &dest)?;
-    let size = std::fs::metadata(&dest)?.len();
+    let cfg = load_config(config.clone(), data_dir, None, None)?;
+    let config_src = config.filter(|p| p.is_file());
+    let summary = backup::make_backup(
+        &cfg.data_dir.join("sentinel.db"),
+        &cfg.data_dir.join("pki"),
+        config_src.as_deref(),
+        &dest,
+    )?;
     println!("{}", dest.display());
-    println!("# {} bytes — snapshot of {}", size, src.display());
+    println!(
+        "# {} bytes — {} entries: db {} B ({} agents) + {} pki files + {}config + manifest",
+        summary.zip_bytes,
+        summary.entries,
+        summary.db_bytes,
+        summary.agents,
+        4,
+        if summary.entries > 6 { "with " } else { "no " },
+    );
+    Ok(())
+}
+
+/// M12: restore a DR bundle into a data dir. The PKI rides along, so a
+/// restored DB + PKI keeps the fleet: agent certs chain to the same CA and
+/// the DB still knows every agent id.
+fn restore_cmd(
+    zip: PathBuf,
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    force: bool,
+) -> Result<()> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    let report = backup::restore_backup(&zip, &cfg.data_dir, force)?;
+    println!("restored {} -> {}", zip.display(), cfg.data_dir.display());
+    println!("  sentinel.db   {} bytes", report.db_bytes);
+    if report.pki_in_bundle {
+        println!(
+            "  pki/            {} files (keys 0600) — agents reconnect as-is",
+            report.pki_written
+        );
+    } else {
+        println!("  pki/            NOT IN BUNDLE — agents would need re-enrolling");
+    }
+    match report.config {
+        backup::ConfigAction::Written => println!("  server.toml     written into the data dir"),
+        backup::ConfigAction::KeptExisting => println!("  server.toml     kept the target's existing config"),
+        backup::ConfigAction::NotInZip => println!("  server.toml     not in the bundle"),
+    }
+    if let Some(m) = &report.manifest {
+        let when = time::OffsetDateTime::from_unix_timestamp((m.created_ms / 1000) as i64)
+            .map(|t| format!("{} {}", t.date(), t.time()))
+            .unwrap_or_else(|_| format!("{} ms", m.created_ms));
+        println!(
+            "# backup taken {} with sentinel v{} ({} agents)",
+            when, m.version, m.agents
+        );
+    }
+    println!("# start the server: sentinel-server run --config <config>");
     Ok(())
 }
 

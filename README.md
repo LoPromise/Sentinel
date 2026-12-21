@@ -89,8 +89,9 @@ detections; verdicts stored and queryable.
 
 **Ops** — argon2id auth (admin/viewer roles, sessions, user management),
 server-issued CA with per-agent client certs and hybrid post-quantum TLS
-(X25519MLKEM768), retention sweeper + WAL checkpointing + vacuum, online
-DB backup (`VACUUM INTO`), webhook/ntfy/MQTT alert notifications, OpenAPI
+(X25519MLKEM768), retention sweeper + WAL checkpointing + vacuum, one-zip
+DR backup (DB snapshot + PKI + config) with `restore`, webhook/ntfy/MQTT
+alert notifications, OpenAPI
 3.0 spec with Swagger UI, and a dependency-free embedded web dashboard.
 
 ## Layout
@@ -151,8 +152,8 @@ Package sanity gate: `scripts/package-test.sh`. Details in
     # validate a rule set without starting the server
     ./target/release/sentinel-server check-rules --rules-dir ./rules
 
-    # compact online snapshot of the events DB (safe while running)
-    ./target/release/sentinel-server backup /var/backups/sentinel-$(date +%F).db --data-dir ./data
+    # one-zip DR bundle: DB snapshot + PKI + config (safe while running)
+    ./target/release/sentinel-server backup /var/backups/sentinel-$(date +%F).zip --data-dir ./data
 
 Dashboard/API: `https://<host>:9443/` (self-signed; `-k` for curl).
 
@@ -169,7 +170,8 @@ Dashboard/API: `https://<host>:9443/` (self-signed; `-k` for curl).
 | `cves`                 | Match installed packages against the stored feed; `--agent-id` (latest inventory) or `--dpkg-status` (offline) |
 | `backfill-vuln-stats`  | Recompute the active-only vuln_stats series for stored day buckets (`--force` over filled rows) |
 | `hash-password`        | Argon2id-hash a password for the `[auth]` config (TTY prompt or stdin) |
-| `backup`               | `VACUUM INTO` snapshot of the events DB, safe against a running server |
+| `backup`               | One-zip DR bundle: DB snapshot (`VACUUM INTO`) + `pki/` + config, safe against a running server |
+| `restore`              | Restore a bundle into a data dir (DB + PKI + config); `--force` overwrites — agents reconnect without re-enrolling |
 
 Agent CLI: `enroll` (writes identity + config) and `run`.
 

@@ -24,6 +24,7 @@ Self-contained PKI/config/workdir per run (no cleanup surprises):
 | `scripts/m4-sca-test.sh` | M4 SCA round trip |
 | `scripts/m4-ar-test.sh` | M4 active response (+ allowlist negative test) |
 | `scripts/m5-test.sh` | M5 auth/UI/notifications |
+| `scripts/backup-restore-test.sh` | M12 backup bundle + restore + fleet continuity (same agent reconnects, no re-enroll) |
 | `scripts/m7-journald-test.sh` | M7 journald source round trip (skips if journalctl absent) |
 | `scripts/package-test.sh` | .deb/.rpm sanity gate |
 
