@@ -2,8 +2,7 @@
 
 Sentinel is a lightweight host intrusion detection system for small
 self-hosters and Debian-based fleets, written in pure Rust. Two static
-binaries — a server and an agent — plus one SQLite file. No JVM, no
-Elasticsearch/OpenSearch, no indexer cluster, no LLMs.
+binaries — a server and an agent — plus one SQLite file.
 
 ## Where it came from
 
@@ -92,18 +91,18 @@ dependency-free embedded web dashboard.
 
 ## Where things live
 
-| Path             | What                                                    |
-|------------------|---------------------------------------------------------|
-| `crates/common`  | wire protocol + shared types                            |
-| `crates/server`  | `sentinel-server`                                       |
-| `crates/agent`   | `sentinel-agent`                                        |
-| `rules/`         | default decoders + rules (embedded, copied on first run) |
-| `policies/`      | bundled SCA policy (`cis-lite.yaml`)                    |
-| `vendor/yara-sys`| vendored libyara with the OpenSSL-4 patch               |
-| `fuzz/`          | cargo-fuzz targets                                      |
-| `packaging/`     | systemd units, example configs, maintainer scripts      |
-| `scripts/`       | e2e tests, RAM gates, hardening/soak scripts            |
-| `docs/`          | this mdBook site                                        |
+| Path              | What                                                     |
+| ----------------- | -------------------------------------------------------- |
+| `crates/common`   | wire protocol + shared types                             |
+| `crates/server`   | `sentinel-server`                                        |
+| `crates/agent`    | `sentinel-agent`                                         |
+| `rules/`          | default decoders + rules (embedded, copied on first run) |
+| `policies/`       | bundled SCA policy (`cis-lite.yaml`)                     |
+| `vendor/yara-sys` | vendored libyara with the OpenSSL-4 patch                |
+| `fuzz/`           | cargo-fuzz targets                                       |
+| `packaging/`      | systemd units, example configs, maintainer scripts       |
+| `scripts/`        | e2e tests, RAM gates, hardening/soak scripts             |
+| `docs/`           | this mdBook site                                         |
 
 The full design doc (milestones M0–M10, success criteria, RAM budgets) is
 `PLAN.md` one level above the repo root.

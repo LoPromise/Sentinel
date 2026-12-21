@@ -35,7 +35,7 @@ Self-contained PKI/config/workdir per run (no cleanup surprises):
 | `scripts/rss-profile.sh` | staged-lifecycle RSS via smaps_rollup |
 | `scripts/rss-churn.sh` | N-agent connect/disconnect churn cycles |
 
-## Hardening gates (M6)
+## Hardening gates 
 
 | Script | Gate |
 |--------|------|
@@ -45,7 +45,6 @@ Self-contained PKI/config/workdir per run (no cleanup surprises):
 | `scripts/dhat-analyze.py` | dhat-heap.json analysis |
 | `scripts/soak.sh` | retention soak orchestrator + mTLS load generator (`soak-load.py`); hourly stats.csv, watchdog, resume; `kill -TERM` = clean stop + report |
 
-Long tests (soak, dhat, load) run on a dedicated machine, not the dev box.
 
 ## Results snapshot
 
