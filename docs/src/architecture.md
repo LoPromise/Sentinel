@@ -76,7 +76,7 @@ Functional tables:
 | `agent_patch` / `patch_runs` | auto-patch config + run history |
 | `active_response_log` | AR request audit (both ends) |
 | `malware_scans` | scan verdicts |
-| `enrollment_keys` / `sessions` / `users` / `settings` / `feed_meta` | auth, keys, UI prefs, feed bookkeeping |
+| `enrollment_keys` / `sessions` / `users` / `settings` / `feed_meta` / `revoked_certs` | auth, keys, revocation, UI prefs, feed bookkeeping |
 
 ## PKI & TLS
 
@@ -85,6 +85,22 @@ On first run the server generates its own CA (rcgen) under
 issues per-agent client certs (CN = agent_id). rustls everywhere with the
 aws-lc-rs provider pinned, giving hybrid X25519MLKEM768 key exchange —
 quantum-safe TLS (M10). No OpenSSL anywhere in the normal build.
+
+Agent certs carry an explicit **365-day lease** (rcgen's own default
+validity window is 1975–4096 — effectively never expiring). The agent
+tracks its cert's age and, once it passes 30 days (`renew_after_days`),
+requests a fresh cert over the already-authenticated mTLS session: no
+enrollment key is consumed and the agent needs no inbound access. The
+server issues a new ML-DSA-87 keypair + cert, the agent writes both
+atomically and reconnects with the new identity. An agent offline past
+the lease is refused at the TLS handshake and must re-enroll.
+
+Revocation lives in the `revoked_certs` table, checked on **every** Hello
+(and again at cert renewal): `DELETE /api/v1/agents/{id}` and
+`sentinel-server revoke-agent` write an entry, so a deleted or compromised
+cert is refused on the agent's next connect even though it stays
+cryptographically valid until its lease ends. A fresh enrollment of the
+same agent id lifts the revocation.
 
 ## Concurrency model
 

@@ -13,11 +13,16 @@ use rcgen::{
     KeyUsagePurpose, SanType, PKCS_ML_DSA_87,
 };
 use sentinel_common::SecretString;
+use time::{Duration as TimeDuration, OffsetDateTime};
 
 pub const CA_CERT_FILE: &str = "ca-cert.pem";
 pub const CA_KEY_FILE: &str = "ca-key.pem";
 pub const SERVER_CERT_FILE: &str = "server-cert.pem";
 pub const SERVER_KEY_FILE: &str = "server-key.pem";
+
+/// M11: agent client-cert lease in days (pinned explicitly; rcgen's default
+/// validity window is 1975–4096, i.e. effectively infinite).
+pub const AGENT_CERT_VALIDITY_DAYS: i64 = 365;
 
 pub struct Pki {
     pub dir: PathBuf,
@@ -113,10 +118,19 @@ impl Pki {
     /// server cert stay ECDSA P-384 so browser-facing chains remain verifiable
     /// by classical X.509 stacks (rustls 0.23 has no hybrid certs; the agent
     /// port is only ever talked to by our own rustls agent).
+    ///
+    /// M11: explicit 365-day lease (rcgen's own default would be 1975–4096,
+    /// i.e. never expiring). One day of backdating absorbs clock skew. The
+    /// agent rotates the cert once it ages past `AGENT_CERT_RENEW_AGE_SECS`
+    /// (default 30 d) over its live session; an agent offline beyond the
+    /// lease is refused at the TLS handshake and must re-enroll.
     pub fn issue_agent_cert(&self, agent_id: &str) -> Result<(String, SecretString)> {
         let key =
             KeyPair::generate_for(&PKCS_ML_DSA_87).context("generating agent ML-DSA-87 key")?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - TimeDuration::days(1);
+        params.not_after = now + TimeDuration::days(AGENT_CERT_VALIDITY_DAYS);
         params.distinguished_name.push(DnType::CommonName, agent_id);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.use_authority_key_identifier_extension = true;
@@ -224,6 +238,49 @@ mod tests {
             kp.to_pkcs8v1().expect("re-marshal").as_ref(),
             der.as_slice(),
             "seed-form marshal is not idempotent"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// M11: agent certs carry an explicit 365-day lease (1 day of backdating
+    /// for clock skew) instead of rcgen's 1975–4096 default.
+    #[test]
+    fn agent_cert_validity_is_one_year_lease() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-certs-validity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        ));
+        let pki = Pki::load_or_create(&dir, &["localhost".to_string()]).expect("load_or_create");
+        let (cert_pem, _key_pem) = pki
+            .issue_agent_cert("validity-test-agent")
+            .expect("issue_agent_cert");
+
+        let mut cur = cert_pem.as_bytes();
+        let der = rustls_pemfile::certs(&mut cur)
+            .next()
+            .expect("cert present")
+            .expect("cert parses");
+        use x509_parser::prelude::{FromDer, X509Certificate};
+        let (_rest, cert) = X509Certificate::from_der(&der).expect("cert parses as X.509");
+        let nb = cert.validity().not_before.timestamp();
+        let na = cert.validity().not_after.timestamp();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        assert!(nb <= now && now <= na, "now outside validity window");
+        // ~1 day backdated, ~365 days forward.
+        assert!((now - nb).abs() <= 2 * 86400, "not_before not backdated ~1d: {nb}");
+        let span = na - nb;
+        assert!(
+            (364 * 86400..367 * 86400).contains(&span),
+            "validity span {span}s is not ~366 days"
         );
 
         fs::remove_dir_all(&dir).ok();

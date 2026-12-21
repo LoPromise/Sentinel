@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS agents (
     last_rss_kb      INTEGER,
     protocol_version INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS revoked_certs (
+    agent_id       TEXT PRIMARY KEY,
+    revoked_at_ms  INTEGER NOT NULL,
+    reason         TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS events (
     id       INTEGER PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -884,6 +889,13 @@ pub fn consume_key_and_insert_agent(
             sentinel_common::PROTOCOL_VERSION as i64
         ],
     )?;
+    // M11: a fresh enrollment un-revokes the id — enrolling is the deliberate
+    // "I trust this agent again" decision (the old cert/key pair is replaced
+    // anyway; the revocation entry would otherwise block the new identity).
+    tx.execute(
+        "DELETE FROM revoked_certs WHERE agent_id = ?1",
+        params![agent_id],
+    )?;
     tx.commit()?;
     Ok(true)
 }
@@ -1677,7 +1689,38 @@ pub fn delete_agent(conn: &Connection, agent_id: &str) -> Result<AgentDeleteCoun
         vuln_stats: del("DELETE FROM vuln_stats WHERE agent_id = ?1")?,
         agent_row: conn.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])? == 1,
     };
+    // M11: delete also revokes — the cert stays cryptographically valid until
+    // its lease ends, so record the revocation (checked at Hello and at cert
+    // renewal). Idempotent; a later re-enrollment of the same id lifts it.
+    conn.execute(
+        "INSERT INTO revoked_certs(agent_id, revoked_at_ms, reason) VALUES (?1, ?2, 'deleted')
+         ON CONFLICT(agent_id) DO UPDATE SET revoked_at_ms = excluded.revoked_at_ms",
+        params![agent_id, now_ms() as i64],
+    )?;
     Ok(counts)
+}
+
+/// M11: revoke an agent's client cert (compromise response that keeps the
+/// data). Checked at Hello and at cert renewal; takes effect on the agent's
+/// next connect. A fresh enrollment of the same agent_id lifts it.
+pub fn revoke_agent(conn: &Connection, agent_id: &str, reason: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO revoked_certs(agent_id, revoked_at_ms, reason) VALUES (?1, ?2, ?3)
+         ON CONFLICT(agent_id) DO UPDATE SET revoked_at_ms = excluded.revoked_at_ms,
+                                               reason = excluded.reason",
+        params![agent_id, now_ms() as i64, reason],
+    )?;
+    Ok(())
+}
+
+/// M11: is the agent's cert revoked? (Hello + cert renewal gate.)
+pub fn is_revoked(conn: &Connection, agent_id: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM revoked_certs WHERE agent_id = ?1",
+        params![agent_id],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
 }
 
 /// Read one `anomaly_state` row's JSON payload (M4).
@@ -2275,6 +2318,51 @@ mod tests {
         let none = delete_agent(&conn, "nobody").unwrap();
         assert!(!none.agent_row);
         assert_eq!(none.total(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M11: revocation lifecycle — revoke blocks at Hello/renewal, delete
+    /// also revokes, and a fresh enrollment of the same id lifts it.
+    #[test]
+    fn revoke_lifecycle() {
+        let dir =
+            std::env::temp_dir().join(format!("sentinel-dbtest-revoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&dir.join("test.db")).unwrap();
+
+        // Enroll through the real path (key consumption + agent insert).
+        insert_enrollment_key(&conn, "k1", 2).unwrap();
+        assert!(consume_key_and_insert_agent(&mut conn, "k1", "a1", "host").unwrap());
+        assert!(!is_revoked(&conn, "a1"));
+
+        // Manual revoke → refused at Hello and at cert renewal.
+        revoke_agent(&conn, "a1", "compromised").unwrap();
+        assert!(is_revoked(&conn, "a1"));
+        let reason: String = conn
+            .query_row(
+                "SELECT reason FROM revoked_certs WHERE agent_id='a1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "compromised");
+
+        // Revoke is idempotent (upsert, no duplicate rows).
+        revoke_agent(&conn, "a1", "again").unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM revoked_certs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+
+        // Delete also revokes (row gone, cert entry stays).
+        let counts = delete_agent(&conn, "a1").unwrap();
+        assert!(counts.agent_row);
+        assert!(is_revoked(&conn, "a1"));
+
+        // A fresh enrollment of the same id un-revokes.
+        assert!(consume_key_and_insert_agent(&mut conn, "k1", "a1", "host2").unwrap());
+        assert!(!is_revoked(&conn, "a1"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

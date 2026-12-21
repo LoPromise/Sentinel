@@ -31,6 +31,9 @@ const MAX_LINE_BYTES: usize = 1 << 20; // 1 MiB per NDJSON message
 #[derive(Clone)]
 pub struct AgentPort {
     pub tls: Arc<rustls::ServerConfig>,
+    /// M11: the PKI, for on-session cert renewal (CertRenew →
+    /// `issue_agent_cert`). Shared with the enroll API.
+    pub pki: Arc<crate::certs::Pki>,
     pub db: Arc<Mutex<Connection>>,
     pub db_tx: mpsc::Sender<DbWrite>,
     pub rules: Arc<rules::RuleSet>,
@@ -164,12 +167,15 @@ impl AgentPort {
         if agent_id != cn {
             bail!("identity mismatch: hello agent_id '{agent_id}' != cert CN '{cn}'");
         }
-        let known = {
+        let (known, revoked) = {
             let conn = self
                 .db
                 .lock()
                 .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
-            db::agent_exists(&conn, &agent_id)
+            (
+                db::agent_exists(&conn, &agent_id),
+                db::is_revoked(&conn, &agent_id),
+            )
         };
         if !known {
             let _ = send_msg(
@@ -180,6 +186,19 @@ impl AgentPort {
             )
             .await;
             bail!("unknown agent {agent_id}");
+        }
+        // M11: revocation gate — a deleted/revoked agent's cert stays
+        // cryptographically valid until its lease ends, so the DB is the
+        // authority. Checked on EVERY connect (and again at CertRenew).
+        if revoked {
+            let _ = send_msg(
+                &mut writer,
+                &ServerMsg::Error {
+                    message: "agent revoked".into(),
+                },
+            )
+            .await;
+            bail!("agent {agent_id} revoked");
         }
         send_msg(
             &mut writer,
@@ -311,6 +330,57 @@ impl AgentPort {
                 Ok(AgentMsg::ScanComplete { scan_id }) => {
                     if let Some(up) = uploads.remove(&scan_id) {
                         self.finish_scan(&agent_id, &cmd_tx, scan_id, up).await;
+                    }
+                }
+                // M11: cert renewal over the already-authenticated session —
+                // no enrollment key burned. Same gate as Hello (known + not
+                // revoked); the reply flows through the cmd forwarder like
+                // every other server→agent frame. The agent writes the new
+                // identity and reconnects with it.
+                Ok(AgentMsg::CertRenew { agent_id: req_id }) => {
+                    if req_id != agent_id {
+                        warn!(agent = %agent_id, %req_id, "cert renew id mismatch");
+                        let _ = cmd_tx
+                            .send(ServerMsg::Error {
+                                message: "cert renew: agent_id mismatch".into(),
+                            })
+                            .await;
+                    } else {
+                        let ok = {
+                            let conn = self
+                                .db
+                                .lock()
+                                .map_err(|e| anyhow::anyhow!("db lock poisoned: {e}"))?;
+                            db::agent_exists(&conn, &agent_id) && !db::is_revoked(&conn, &agent_id)
+                        };
+                        if !ok {
+                            warn!(agent = %agent_id, "cert renewal rejected: unknown or revoked");
+                            let _ = cmd_tx
+                                .send(ServerMsg::Error {
+                                    message: "cert renewal rejected: unknown or revoked agent".into(),
+                                })
+                                .await;
+                        } else {
+                            match self.pki.issue_agent_cert(&agent_id) {
+                                Ok((cert_pem, key_pem)) => {
+                                    info!(agent = %agent_id, "agent cert renewed");
+                                    let _ = cmd_tx
+                                        .send(ServerMsg::CertRenewed {
+                                            cert_pem,
+                                            key_pem: key_pem.as_str().to_string(),
+                                        })
+                                        .await;
+                                }
+                                Err(e) => {
+                                    warn!(agent = %agent_id, "cert issuance failed: {e:#}");
+                                    let _ = cmd_tx
+                                        .send(ServerMsg::Error {
+                                            message: "cert issuance failed".into(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(other) => debug!(agent = %agent_id, "unexpected message: {other:?}"),

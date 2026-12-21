@@ -124,6 +124,19 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         uses: i64,
     },
+    /// Revoke an agent's client cert (M11): refused at Hello and at cert
+    /// renewal until a fresh enrollment of the same agent id lifts it
+    RevokeAgent {
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Agent id to revoke
+        agent_id: String,
+        /// Reason recorded in the DB
+        #[arg(long, default_value = "manual")]
+        reason: String,
+    },
     /// Validate decoders/rules TOML and exit (CI / pre-deploy check)
     CheckRules {
         /// Rules directory (default: <data_dir>/rules, or embedded defaults)
@@ -257,6 +270,12 @@ async fn main() -> Result<()> {
             data_dir,
             uses,
         } => new_key(config, data_dir, uses),
+        Cmd::RevokeAgent {
+            config,
+            data_dir,
+            agent_id,
+            reason,
+        } => revoke_agent(config, data_dir, &agent_id, &reason),
         Cmd::CheckRules {
             rules_dir,
             config,
@@ -583,6 +602,7 @@ async fn run(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let port = agent_port::AgentPort {
         tls: Arc::new(agent_tls),
+        pki: Arc::clone(&pki),
         db: Arc::clone(&db),
         db_tx: db_tx.clone(),
         rules: Arc::clone(&rules),
@@ -931,6 +951,27 @@ fn new_key(config: Option<PathBuf>, data_dir: Option<PathBuf>, uses: i64) -> Res
         uses,
         cfg.data_dir.join("sentinel.db").display()
     );
+    Ok(())
+}
+
+/// M11: revoke an agent's client cert. The cert stays cryptographically
+/// valid until its lease ends, so the DB is the authority: checked at
+/// Hello and at cert renewal, taking effect on the agent's next connect.
+/// A fresh enrollment of the same agent id lifts the revocation.
+fn revoke_agent(
+    config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    agent_id: &str,
+    reason: &str,
+) -> Result<()> {
+    let cfg = load_config(config, data_dir, None, None)?;
+    let conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
+    if !db::agent_exists(&conn, agent_id) {
+        bail!("unknown agent {agent_id}");
+    }
+    db::revoke_agent(&conn, agent_id, reason)?;
+    println!("revoked {agent_id} ({reason}) — refused at next connect");
+    println!("# a fresh enrollment of the same agent id lifts the revocation");
     Ok(())
 }
 

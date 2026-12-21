@@ -116,6 +116,7 @@ Written by `sentinel-agent enroll`. Defaults:
 | `ar_allowlist_path` | none | script allowlist file |
 | `ar_audit_path` | none | local AR audit file |
 | `auto_patch` | true | accept scheduled patch runs |
+| `renew_after_days` | 30 | request a fresh cert from the server once the client cert ages past this (0 = every connect) |
 | `journald_enabled` | false | follow the journal instead of log files |
 | `journald_units` | [] | unit filter (e.g. `["ssh", "sudo"]`) |
 | `journald_cursor` | auto | cursor file for gap-free resume |

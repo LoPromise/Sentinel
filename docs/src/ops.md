@@ -50,6 +50,30 @@ first run, never overwritten). Edit the local copy, then:
 No hot reload (by design — a bad rule set must not wedge a running
 server; startup validation refuses bad rules instead).
 
+## Cert lifecycle & revocation
+
+Agent certs are issued with an explicit 365-day lease. The agent checks
+its cert's age on every connect and, once it passes 30 days
+(`renew_after_days` in agent.toml), requests a fresh cert over the live
+mTLS session: the server issues a new ML-DSA-87 keypair + cert, the agent
+writes both atomically and reconnects. No enrollment key is consumed and
+the agent needs no inbound access.
+
+An agent offline past the lease is refused at the TLS handshake (rustls
+validity check) and must re-enroll.
+
+Revocation lives in the `revoked_certs` table and is checked on every
+Hello (and every cert renewal):
+
+- `DELETE /api/v1/agents/{id}` — delete the agent and revoke its cert.
+- `sentinel-server revoke-agent --agent-id <ID> --reason <WHY>` — revoke
+  without deleting data (compromise response).
+
+A fresh enrollment of the same agent id lifts the revocation. Two caveats:
+revocation takes effect on the agent's *next* connect — a currently
+connected session is not kicked — and `sentinel-agent enroll` proposes a
+fresh agent id (the old revocation entry is then harmless residue).
+
 ## Feed management
 
 - Automatic: `[feeds] refresh_hours = 12`.

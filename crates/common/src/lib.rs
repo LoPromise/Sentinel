@@ -11,6 +11,14 @@ pub use secret::SecretString;
 /// Protocol version. Bump on breaking wire changes; server rejects mismatched agents.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Cert renewal age: once the agent's client certificate is older than this,
+/// the agent asks the server for a fresh one over its live mTLS session
+/// (default 30 days; the agent `renew_after_days` config overrides it).
+/// Agent certs are issued on a 365-day lease (server `certs.rs`), so an
+/// agent offline past the lease is refused at the TLS handshake and has to
+/// re-enroll.
+pub const AGENT_CERT_RENEW_AGE_SECS: i64 = 30 * 24 * 3600;
+
 /// Agent -> Server messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -49,6 +57,12 @@ pub enum AgentMsg {
     /// All chunks sent; the server reassembles, hashes, scans, and replies
     /// with a `ScanVerdict`.
     ScanComplete { scan_id: String },
+    /// Cert renewal: the agent's client certificate is due for rotation
+    /// (default: 30 days after issue, on a 365-day lease). Sent over the
+    /// already-authenticated mTLS session, so no enrollment key is burned.
+    /// The server answers with `CertRenewed` (or `Error` when the agent is
+    /// revoked/unknown).
+    CertRenew { agent_id: String },
 }
 
 /// A telemetry event. `kind` selects the decoder/handler on the server.
@@ -81,6 +95,10 @@ pub enum ServerMsg {
         verdict: String,
         detail: String,
     },
+    /// Fresh client cert + key for the requesting agent (cert renewal).
+    /// The agent writes both atomically and reconnects with the new
+    /// identity; the old cert/key pair stops being useful immediately.
+    CertRenewed { cert_pem: String, key_pem: String },
 }
 
 /// Enrollment request: agent proves it holds a valid one-time enrollment key.

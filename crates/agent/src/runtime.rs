@@ -362,6 +362,33 @@ async fn session(
     }
     info!("connected as agent {}", cfg.agent_id);
 
+    // M11: cert renewal — once the client cert's age passes
+    // `renew_after_days` (default 30, on a 365-day lease) request a fresh
+    // cert over this already-authenticated session: no enrollment key
+    // burned, no re-enroll. The server answers CertRenewed (or Error when
+    // revoked/unknown); on success the identity files are rewritten and we
+    // reconnect with the new cert.
+    let renew_threshold_secs = cfg.renew_after_days.saturating_mul(86_400) as i64;
+    match cert_age_secs(&cert_pem) {
+        Ok(age) if age >= renew_threshold_secs => {
+            info!(
+                age_days = age / 86_400,
+                "client cert due for renewal — requesting over this session"
+            );
+            if write_tx
+                .send(AgentMsg::CertRenew {
+                    agent_id: cfg.agent_id.clone(),
+                })
+                .await
+                .is_err()
+            {
+                warn!("writer task gone before cert renewal");
+            }
+        }
+        Ok(_) => {}
+        Err(e) => warn!("client cert age unreadable, skipping renewal check: {e:#}"),
+    }
+
     // Read loop: the server only pushes config/command/error frames today.
     let mut buf = String::new();
     loop {
@@ -475,9 +502,59 @@ async fn session(
                 "error" => warn!(scan_id = %scan_id, "scan error: {detail}"),
                 _ => info!(scan_id = %scan_id, "scan clean"),
             },
+            // M11: fresh cert+key for this agent. Write both atomically and
+            // reconnect — the next session presents the new identity. A
+            // rejected renewal shows up as a plain server error above (the
+            // old cert stays in place and the renewal is retried on the
+            // next connect).
+            Ok(ServerMsg::CertRenewed { cert_pem, key_pem }) => {
+                match write_identity(cfg, &cert_pem, &key_pem) {
+                    Ok(()) => {
+                        info!("cert renewed — reconnecting with the new identity");
+                        break;
+                    }
+                    Err(e) => warn!(
+                        "cert renewed but identity write failed: {e:#} (retry on next connect)"
+                    ),
+                }
+            }
             Err(e) => warn!("malformed server message: {e}"),
         }
     }
     set.shutdown().await;
+    Ok(())
+}
+
+/// M11: age of the client cert in seconds (now minus not_before). Parsing
+/// only — no crypto; x509-parser is already in the tree via rcgen.
+fn cert_age_secs(cert_pem: &str) -> Result<i64> {
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let mut cur = std::io::Cursor::new(cert_pem.as_bytes());
+    let der = rustls_pemfile::certs(&mut cur)
+        .next()
+        .transpose()?
+        .context("client cert PEM contains no certificate")?;
+    let (_rest, cert) = X509Certificate::from_der(&der)?;
+    let not_before = cert.validity().not_before.timestamp();
+    Ok(now_ms() as i64 / 1000 - not_before)
+}
+
+/// M11: write the renewed cert + key atomically (tmp file + rename; the
+/// key gets 0600 like at enrollment). A crash mid-write leaves the old
+/// identity intact.
+fn write_identity(cfg: &AgentConfig, cert_pem: &str, key_pem: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for (path, data, mode) in [
+        (cfg.client_cert_path.as_str(), cert_pem, None),
+        (cfg.client_key_path.as_str(), key_pem, Some(0o600u32)),
+    ] {
+        let tmp = format!("{path}.tmp");
+        std::fs::write(&tmp, data).with_context(|| format!("writing {tmp}"))?;
+        if let Some(m) = mode {
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m))
+                .with_context(|| format!("chmod 600 {tmp}"))?;
+        }
+        std::fs::rename(&tmp, path).with_context(|| format!("renaming {tmp} -> {path}"))?;
+    }
     Ok(())
 }

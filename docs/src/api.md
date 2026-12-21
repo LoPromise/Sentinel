@@ -27,7 +27,7 @@ The machine-readable spec is generated with utoipa:
 | `GET /api/v1/agents/{id}/events?limit=N` | per-agent events |
 | `GET /api/v1/agents/{id}/inventory` | latest inventory snapshot |
 | `GET /api/v1/agents/{id}/cves` | per-agent CVE list |
-| `DELETE /api/v1/agents/{id}` | delete agent (+ data) |
+| `DELETE /api/v1/agents/{id}` | delete agent (+ data; also revokes its cert) |
 
 ## Events, search, rules
 

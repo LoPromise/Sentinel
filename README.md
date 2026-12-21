@@ -162,6 +162,7 @@ Dashboard/API: `https://<host>:9443/` (self-signed; `-k` for curl).
 |------------------------|----------------------------------------------------------------------|
 | `run`                  | Run the server (agent port + API); `--scan-engine` overrides `[malware]` |
 | `new-key`              | Mint an enrollment key (`--uses N`)                                  |
+| `revoke-agent`         | Revoke an agent cert (`--agent-id`, `--reason`); refused at next connect, lifted by a fresh enrollment |
 | `check-rules`          | Validate decoders/rules TOML offline (CI / pre-deploy)               |
 | `refresh-feeds`        | Download + ingest debsecan, NVD (modified feed), and KEV; `--no-nvd`, `--no-kev`, offline `--*-file` variants |
 | `backfill-nvd`         | One-off per-year NVD backfill (2002..now) so historical CVEs gain CVSS scores; already-done years skipped, `--force` refetches |
@@ -230,7 +231,7 @@ decoders match, and a cursor file makes resume gap-free.
 | `GET /api/v1/agents/{id}/events?limit=N` | per-agent events |
 | `GET /api/v1/agents/{id}/inventory` | latest inventory snapshot |
 | `GET /api/v1/agents/{id}/cves` | per-agent CVE list |
-| `DELETE /api/v1/agents/{id}` | delete agent (+ its data) |
+| `DELETE /api/v1/agents/{id}` | delete agent (+ its data; also revokes its cert) |
 | `GET /api/v1/cves/fleet` | per-CVE fleet rollup (`?active=1` = hits with no fix yet) |
 | `GET /api/v1/cves/fleet_hits` | per-CVE per-host hit details (hostname, package, version, status) |
 | `POST /api/v1/cves/refresh` | on-demand feed refresh (admin; 409 while one runs) |
@@ -374,6 +375,11 @@ Long tests (soak, dhat, load) run on a dedicated machine, not the dev box.
   quantum-safe TLS, M10); no OpenSSL.
 - Enrollment keys are single/multi-use, consumed atomically in one SQLite
   tx.
+- Agent certs carry an explicit 365-day lease. Agents renew automatically
+  over their authenticated mTLS session once the cert ages past 30 days —
+  no enrollment key burned, no inbound access needed. An agent offline
+  past the lease is refused, and revocations (`revoked_certs`, checked on
+  every Hello) block deleted or compromised certs.
 - Auth: argon2id password hashes, cookie sessions, admin/viewer roles;
   AR commands additionally gated by the agent-side allowlist + rate cap.
 

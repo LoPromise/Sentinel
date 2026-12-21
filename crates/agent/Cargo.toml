@@ -26,6 +26,9 @@ rustls-pemfile = "2.2.0"
 sentinel-common = { version = "0.1.0", path = "../common" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# M11: parse the client cert's validity window (renewal-age check). Parsing
+# only — no crypto; already in the tree via rcgen on the server side.
+x509-parser = "0.18.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs", "process"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 toml = "1.2.3"

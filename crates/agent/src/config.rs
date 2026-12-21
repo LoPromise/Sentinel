@@ -69,6 +69,13 @@ pub struct AgentConfig {
     /// Default ON — the command is fixed argv over the mTLS channel and
     /// the schedule lives server-side; this is the local kill switch.
     pub auto_patch: bool,
+    /// M11 cert renewal: once the client cert's age exceeds this many days,
+    /// the agent requests a fresh cert from the server over its live mTLS
+    /// session (no enrollment key burned). Certs are issued on a 365-day
+    /// lease; an agent offline past the lease is refused at the TLS
+    /// handshake and must re-enroll. 0 = renew on every connect (testing).
+    /// Default: 30.
+    pub renew_after_days: u64,
     /// M7: journald log source — follow the systemd journal via
     /// `journalctl -f -o json` and ship entries through the same "log"
     /// event path as file tailing. Each entry is rebuilt syslog-style
@@ -114,6 +121,7 @@ impl Default for AgentConfig {
             ar_allowlist_path: None,
             ar_audit_path: None,
             auto_patch: true,
+            renew_after_days: 30,
             journald_enabled: false,
             journald_units: Vec::new(),
             journald_cursor: default_journald_cursor(),
