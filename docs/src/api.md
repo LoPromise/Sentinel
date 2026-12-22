@@ -14,7 +14,7 @@ The machine-readable spec is generated with utoipa:
 | Route | |
 |-------|--|
 | `GET /api/v1/health` | `{"ok":true,"service":"sentinel-server"}` |
-| `POST /api/v1/enroll` | `{enrollment_key, hostname, agent_id?}` → identity |
+| `POST /api/v1/enroll` | `{enrollment_key, hostname, agent_id?}` → identity (429 past 10 attempts/IP/10 min) |
 | `GET /api/v1/agent/bin` / `GET /api/v1/agent/ca` | agent binary / CA download |
 | `GET /api/v1/enrollment_keys` / `POST` | list / mint keys |
 | `DELETE /api/v1/enrollment_keys/{key}` | revoke |
@@ -77,6 +77,12 @@ The machine-readable spec is generated with utoipa:
 | `GET /api/v1/users` / `POST /api/v1/users` | list / create (admin) |
 | `DELETE /api/v1/users/{username}` | delete (admin) |
 | `POST /api/v1/users/{username}/password` | set password (admin) |
+
+Failed logins are throttled per username *and* per client IP: the failed
+request sleeps 3 s, 6 s, 12 s, … (`throttle_base_secs` × 2^(n−1), capped at
+`throttle_max_secs`). A successful login clears both counters; so does a
+15-minute gap between failures. Counters are in-memory (a restart clears
+them). `/enroll` gets a flat cap: 10 attempts per IP per 10 minutes.
 
 ## Misc
 

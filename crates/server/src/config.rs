@@ -91,6 +91,11 @@ pub struct AuthConfig {
     pub viewer_password_hash: Option<String>,
     /// Session lifetime in hours.
     pub session_hours: u64,
+    /// M14: first failed-login throttle delay in seconds; doubles per
+    /// consecutive failure (3 → 6 → 12 → …).
+    pub throttle_base_secs: u64,
+    /// M14: cap on the failed-login throttle delay.
+    pub throttle_max_secs: u64,
 }
 
 impl Default for AuthConfig {
@@ -99,6 +104,8 @@ impl Default for AuthConfig {
             admin_password_hash: None,
             viewer_password_hash: None,
             session_hours: 12,
+            throttle_base_secs: 3,
+            throttle_max_secs: 300,
         }
     }
 }

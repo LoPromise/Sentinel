@@ -34,6 +34,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use axum::extract::ConnectInfo;
 use rusqlite::Connection;
 use rust_embed::RustEmbed;
 use sentinel_common::{EnrollRequest, EnrollResponse, SecretString};
@@ -81,6 +82,8 @@ pub struct ApiState {
     pub notify_cfg: crate::config::NotificationsConfig,
     /// M13: effective agent-watch config — GET /settings/watch fallback.
     pub watch_cfg: crate::config::WatchConfig,
+    /// M14: login/enroll failure throttling (in-memory counters).
+    pub throttle: Arc<crate::throttle::Throttle>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -243,12 +246,66 @@ struct LoginReq {
 )]
 async fn auth_login(
     State(st): State<ApiState>,
+    ConnectInfo(ip): ConnectInfo<std::net::SocketAddr>,
     Json(req): Json<LoginReq>,
 ) -> axum::response::Response {
     let username = req.username.trim();
     // M9: the plaintext password is secret material — wrap it (hardened
     // builds zeroize + mlock) instead of leaving it on the request heap.
     let password = SecretString::from_string(req.password);
+    // The users table is canonical; the [auth] config hashes are the
+    // bootstrap fallback (a wiped DB never locks anyone out).
+    //
+    // M14: the db guard is scoped to this block — the throttle sleep below
+    // must not run under the lock (it would stall the alert writer for the
+    // whole delay), and a `MutexGuard` isn't `Send` across an await anyway.
+    let throttle_delay = {
+        let conn = match st.db.lock() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("db lock poisoned: {e}");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "internal error" })),
+                )
+                    .into_response();
+            }
+        };
+        let phc: Option<String> = db::user_lookup(&conn, username)
+            .ok()
+            .flatten()
+            .map(|(h, _)| h)
+            .or_else(|| match username {
+                "admin" => st.auth.admin_password_hash.clone(),
+                "viewer" => st.auth.viewer_password_hash.clone(),
+                _ => None,
+            });
+        let ok = phc
+            .as_deref()
+            .map(|h| crate::auth::verify_password(password.as_str(), h))
+            .unwrap_or(false);
+        if ok {
+            None
+        } else {
+            // Record the failure under username + IP; this request pays the
+            // ramped delay (3 s, 6 s, 12 s, …).
+            let delay = st.throttle.login_failure(username, ip.ip(), db::now_ms());
+            warn!(
+                "failed login attempt for user '{username}' from {} (throttled {}s)",
+                ip.ip(),
+                delay.as_secs()
+            );
+            Some(delay)
+        }
+    };
+    if let Some(delay) = throttle_delay {
+        tokio::time::sleep(delay).await;
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid credentials" })),
+        )
+            .into_response();
+    }
     let mut conn = match st.db.lock() {
         Ok(c) => c,
         Err(e) => {
@@ -260,29 +317,6 @@ async fn auth_login(
                 .into_response();
         }
     };
-    // The users table is canonical; the [auth] config hashes are the
-    // bootstrap fallback (a wiped DB never locks anyone out).
-    let phc: Option<String> = db::user_lookup(&conn, username)
-        .ok()
-        .flatten()
-        .map(|(h, _)| h)
-        .or_else(|| match username {
-            "admin" => st.auth.admin_password_hash.clone(),
-            "viewer" => st.auth.viewer_password_hash.clone(),
-            _ => None,
-        });
-    let ok = phc
-        .as_deref()
-        .map(|h| crate::auth::verify_password(password.as_str(), h))
-        .unwrap_or(false);
-    if !ok {
-        warn!("failed login attempt for user '{}'", username);
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "invalid credentials" })),
-        )
-            .into_response();
-    }
     let role = db::user_role(&conn, username)
         .ok()
         .flatten()
@@ -305,6 +339,7 @@ async fn auth_login(
             .into_response();
     }
     info!("login ok: {}", username);
+    st.throttle.login_success(username, ip.ip());
     (
         StatusCode::OK,
         [(
@@ -786,17 +821,38 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 #[utoipa::path(
- post,
- path = "/api/v1/enroll",
- tag = "enrollment",
- request_body(content = sentinel_common::EnrollRequest, description = "enrollment key + hostname"),
- responses((status = 200, description = "issued identity material")),
+    post,
+    path = "/api/v1/enroll",
+    tag = "enrollment",
+    request_body(content = sentinel_common::EnrollRequest, description = "enrollment key + hostname"),
+    responses(
+        (status = 200, description = "issued identity material"),
+        (status = 429, description = "too many enroll attempts from this IP in the window"),
+    ),
 )]
 async fn enroll(
     State(st): State<ApiState>,
+    ConnectInfo(ip): ConnectInfo<std::net::SocketAddr>,
     headers: axum::http::HeaderMap,
     Json(req): Json<EnrollRequest>,
 ) -> (StatusCode, Json<EnrollResponse>) {
+    // M14: cheap per-IP fixed-window cap — the enrollment key is 256-bit,
+    // this only stops key-stuffing spam. Every attempt counts, successes
+    // included.
+    if !st.throttle.enroll_attempt(ip.ip(), db::now_ms()) {
+        warn!("enroll rate limit hit for {}", ip.ip());
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(EnrollResponse {
+                ok: false,
+                agent_id: None,
+                cert_pem: None,
+                key_pem: None,
+                agent_addr: None,
+                error: Some("too many enroll attempts from this address".to_string()),
+            }),
+        );
+    }
     let host_header = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())

@@ -20,9 +20,11 @@ mod nvd;
 mod rules;
 mod sca;
 mod scanner;
+mod throttle;
 mod tls_listener;
 
 use std::net::SocketAddr;
+use axum::serve::ListenerExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1042,10 +1044,18 @@ async fn run(
         refreshing: Arc::clone(&feed_refreshing),
         notify_cfg,
         watch_cfg,
+        throttle: Arc::new(crate::throttle::Throttle::new(
+            cfg.auth.throttle_base_secs,
+            cfg.auth.throttle_max_secs,
+        )),
     });
     info!("API + dashboard: https://{api_addr}");
 
-    axum::serve(tls_listener, app.into_make_service())
+    // M14: TapIo is a no-op tap, but it's what gives the custom TLS
+    // listener axum's `Connected` impl — `ConnectInfo<SocketAddr>` in the
+    // handlers (login/enroll throttling) needs it.
+    let tls_listener = tls_listener.tap_io(|_io| {});
+    axum::serve(tls_listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("shutdown signal received");

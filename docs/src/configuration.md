@@ -28,6 +28,8 @@ server_names = ["sentinel.example.lan", "192.0.2.10"]
 admin_password_hash = "$argon2id$…"
 viewer_password_hash = "$argon2id$…"
 session_hours = 12
+throttle_base_secs = 3
+throttle_max_secs = 300
 ```
 
 Argon2id PHC strings — produce them with
@@ -35,6 +37,12 @@ Argon2id PHC strings — produce them with
 (full API + AR + patch config + users), **viewer** (read + alert actions).
 With **no** hashes configured the API stays open (first-run / localhost
 mode); everything except health/auth/enroll/static then needs a session.
+
+`throttle_base_secs` / `throttle_max_secs` drive the failed-login throttle:
+each failed login makes the request sleep `base × 2^(n−1)` seconds (3, 6,
+12, 24, … capped at max), tracked per username and per IP — a successful
+login resets both. `/enroll` is capped at 10 attempts per IP per 10 minutes
+(429). Counters live in memory; a server restart clears them.
 
 ### [retention]
 
