@@ -28,6 +28,12 @@ pub enum AgentMsg {
         agent_id: String,
         hostname: String,
         version: u32,
+        /// M15: the agent's build version (its CARGO_PKG_VERSION), for
+        /// fleet version awareness. Pre-M15 agents don't send it —
+        /// serde(default) keeps their Hello parsing, and the server simply
+        /// stores nothing (NULL = "never reported").
+        #[serde(default)]
+        agent_version: Option<String>,
     },
     /// Periodic liveness + resource report.
     Heartbeat {
@@ -297,12 +303,30 @@ mod tests {
             agent_id: "a1".into(),
             hostname: "host".into(),
             version: PROTOCOL_VERSION,
+            agent_version: Some("0.1.0".into()),
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains("\"type\":\"hello\""));
         let back: AgentMsg = serde_json::from_str(&s).unwrap();
         match back {
-            AgentMsg::Hello { agent_id, .. } => assert_eq!(agent_id, "a1"),
+            AgentMsg::Hello { agent_id, agent_version, .. } => {
+                assert_eq!(agent_id, "a1");
+                assert_eq!(agent_version.as_deref(), Some("0.1.0"));
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn hello_old_agent_without_version_parses() {
+        // Pre-M15 agents send Hello without agent_version; the field must
+        // default to None rather than break the parse.
+        let back: AgentMsg = serde_json::from_str(
+            r#"{"type":"hello","agent_id":"a1","hostname":"host","version":1}"#,
+        )
+        .unwrap();
+        match back {
+            AgentMsg::Hello { agent_version, .. } => assert_eq!(agent_version, None),
             _ => panic!("wrong variant"),
         }
     }

@@ -817,7 +817,11 @@ async fn auth_password(
  responses((status = 200, description = "liveness probe")),
 )]
 async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "service": "sentinel-server" }))
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "sentinel-server",
+        "version": crate::agent_port::SERVER_VERSION,
+    }))
 }
 
 #[utoipa::path(

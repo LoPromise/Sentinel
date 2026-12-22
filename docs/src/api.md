@@ -13,7 +13,7 @@ The machine-readable spec is generated with utoipa:
 
 | Route | |
 |-------|--|
-| `GET /api/v1/health` | `{"ok":true,"service":"sentinel-server"}` |
+| `GET /api/v1/health` | `{"ok":true,"service":"sentinel-server","version":"<build>"}` |
 | `POST /api/v1/enroll` | `{enrollment_key, hostname, agent_id?}` → identity (429 past 10 attempts/IP/10 min) |
 | `GET /api/v1/agent/bin` / `GET /api/v1/agent/ca` | agent binary / CA download |
 | `GET /api/v1/enrollment_keys` / `POST` | list / mint keys |
@@ -23,7 +23,7 @@ The machine-readable spec is generated with utoipa:
 
 | Route | |
 |-------|--|
-| `GET /api/v1/agents` | fleet list (hostname, OS, status, last seen) |
+| `GET /api/v1/agents` | fleet list (hostname, OS, status, last seen, reported build version) |
 | `GET /api/v1/agents/{id}/events?limit=N` | per-agent events |
 | `GET /api/v1/agents/{id}/inventory` | latest inventory snapshot |
 | `GET /api/v1/agents/{id}/cves` | per-agent CVE list |

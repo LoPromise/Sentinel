@@ -35,7 +35,7 @@ Agent → server (`AgentMsg`, tagged NDJSON):
 
 | Message | Purpose |
 |---------|---------|
-| `Hello` | identity (agent_id, hostname, protocol version); binds the connection |
+| `Hello` | identity (agent_id, hostname, protocol version, build version); binds the connection |
 | `Heartbeat` | periodic liveness + optional agent RSS |
 | `Event` | one telemetry event (`kind`: `log`, `fim`, `inventory`, …) with JSON payload |
 | `Batch` | many events in one frame (backlog flush, bulk inventory) |

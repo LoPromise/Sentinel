@@ -274,6 +274,12 @@ pub enum DbWrite {
         ts_ms: u64,
         rss_kb: Option<u64>,
     },
+    /// M15: the agent reported its build version on Hello — store it for
+    /// fleet version awareness (drift flagging).
+    AgentVersion {
+        agent_id: String,
+        version: String,
+    },
     Alerts {
         alerts: Vec<AlertIn>,
     },
@@ -465,6 +471,8 @@ pub struct AgentRow {
     pub os_like: String,
     pub os_version: String,
     pub os_name: String,
+    /// M15: build version reported on the last Hello (NULL = never reported).
+    pub agent_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -537,6 +545,15 @@ pub fn open(path: &Path) -> Result<Connection> {
              ALTER TABLE agents ADD COLUMN os_name TEXT NOT NULL DEFAULT '';",
         )?;
     }
+    // M15 fleet version awareness: agents report their build version on
+    // Hello. NULL = never reported (pre-M15 agents never do).
+    let has_agent_version: bool = conn
+        .prepare("SELECT agent_version FROM agents LIMIT 0")
+        .map(|_| true)
+        .unwrap_or(false);
+    if !has_agent_version {
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN agent_version TEXT;")?;
+    }
     // Active-vulnerability series (post-M10): the vulns chart switched to
     // active-only counts (hits with no fix version in the feed yet). Old
     // databases keep NULL active columns — `backfill-vuln-stats` fills them.
@@ -600,6 +617,7 @@ pub fn spawn_writer(
                             rows_pending += match &m {
                                 DbWrite::Events { rows, .. } => rows.len(),
                                 DbWrite::Heartbeat { .. } => 1,
+                                DbWrite::AgentVersion { .. } => 1,
                                 DbWrite::Alerts { alerts } => alerts.len(),
                                 DbWrite::MalwareScan(_) => 1,
                                 DbWrite::AnomalyPersist { rows } => rows.len(),
@@ -673,6 +691,14 @@ fn flush(
                     params![agent_id, ts_ms as i64, rss_kb.map(|v| v as i64)],
                 ) {
                     warn!("heartbeat update failed: {e}");
+                }
+            }
+            DbWrite::AgentVersion { agent_id, version } => {
+                if let Err(e) = tx.execute(
+                    "UPDATE agents SET agent_version=?2 WHERE agent_id=?1",
+                    params![agent_id, version],
+                ) {
+                    warn!("agent_version update failed: {e}");
                 }
             }
             DbWrite::Alerts { alerts } => {
@@ -918,7 +944,7 @@ pub fn agent_exists(conn: &Connection, agent_id: &str) -> bool {
 pub fn list_agents(conn: &Connection) -> Result<Vec<AgentRow>> {
     let mut stmt = conn.prepare(
         "SELECT agent_id, hostname, enrolled_ms, last_seen_ms, last_rss_kb,
-                os_id, os_like, os_version, os_name
+                os_id, os_like, os_version, os_name, agent_version
          FROM agents ORDER BY last_seen_ms DESC NULLS LAST, agent_id",
     )?;
     let rows = stmt
@@ -933,6 +959,7 @@ pub fn list_agents(conn: &Connection) -> Result<Vec<AgentRow>> {
                 os_like: r.get(6)?,
                 os_version: r.get(7)?,
                 os_name: r.get(8)?,
+                agent_version: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2053,9 +2080,58 @@ pub fn watch_online_alert(agent_id: &str, silent_secs: u64, ts_ms: i64) -> Alert
     }
 }
 
+/// M15: the agent reported a build version that differs from the server's
+/// on Hello — the "which hosts are still on the old binary" signal after
+/// an upgrade. Deduped per agent, 24 h window, through the same fanout as
+/// the agent_offline/agent_online alerts.
+pub fn version_drift_alert(agent_id: &str, reported: &str, server: &str, ts_ms: i64) -> AlertIn {
+    AlertIn {
+        agent_id: agent_id.to_string(),
+        rule_id: 0,
+        level: 5,
+        group: "agent".into(),
+        description: format!("agent version drift — reports {reported}, server is {server}"),
+        mitre: "[]".into(),
+        dedup_key: format!("agent_version_drift:{agent_id}"),
+        payload: serde_json::json!({ "reported": reported, "server": server }).to_string(),
+        ts_ms,
+        window_ms: 86_400_000,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_version_stored_and_drift_alert_shape() {
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-dbtest-agentversion-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("test.db")).unwrap();
+        conn.execute(
+            "INSERT INTO agents(agent_id, hostname, enrolled_ms) VALUES ('a1','h1',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE agents SET agent_version='0.1.0' WHERE agent_id='a1'",
+            [],
+        )
+        .unwrap();
+        let rows = list_agents(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].agent_version.as_deref(), Some("0.1.0"));
+        let a = version_drift_alert("a1", "9.9.9", "0.1.0", 123);
+        assert_eq!(a.dedup_key, "agent_version_drift:a1");
+        assert_eq!(a.level, 5);
+        assert_eq!(a.group, "agent");
+        assert!(a.description.contains("9.9.9"));
+        assert!(a.description.contains("0.1.0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn users_seed_lookup_crud() {

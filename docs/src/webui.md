@@ -11,7 +11,7 @@ behind the session cookie).
 |-------|------|
 | `#/` | **Dashboard** — fleet cards (agents online, alerts, vuln glance incl. active hits), recent alerts, vuln trend chart |
 | `#/alerts` | **Alerts** — filterable table (free text over description/agent/host, rule, level range, ack/suppressed), host column with agent_id tooltip, detail drawer with ack/suppress/clear-state |
-| `#/agents` | **Agents** — fleet list with per-row delete |
+| `#/agents` | **Agents** — fleet list with version column (drift badge) and per-row delete |
 | `#/agent/{id}` | **Agent detail** — events, inventory, per-agent CVEs |
 | `#/vulns` | **Vulns** — severity cards, 6-series trend chart (total/critical/high/medium/low/active), fleet CVE table with per-host hit details, active-only toggle, refresh-feeds button (admin) |
 | `#/rules` | **Rules** — loaded decoders + rules |
@@ -27,6 +27,11 @@ behind the session cookie).
   a shared `sevNum()` map.
 - Host cells show `hostname` with the raw agent_id as `title` tooltip
   (fleet_hits/SCA detail drawers also show the short id).
+- Agent tables carry a **version** column: the build version each agent
+  reported on its last Hello. It differs from the server's version → ⚠
+  drift badge (the "who's still on the old binary" signal after an
+  upgrade); `—` = an agent that never reported one (pre-version-reporting
+  builds). Drift also fires an `agent` alert through the normal fanout.
 - Live updates via `GET /api/v1/ws` (agent status + alerts).
 - Page sections are non-fatal: `Promise.all` + per-section `.catch` so one
   failing endpoint doesn't blank the page.

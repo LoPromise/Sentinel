@@ -335,6 +335,7 @@ async fn session(
             agent_id: cfg.agent_id.clone(),
             hostname: crate::enroll::hostname(),
             version: PROTOCOL_VERSION,
+            agent_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         })
         .await
         .context("writer task gone before Hello")?;

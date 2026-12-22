@@ -270,10 +270,11 @@ window.addEventListener("hashchange", loadView);
 
 async function pageDashboard(view) {
   setActiveNav("dashboard");
-  const [stats, agents, alerts] = await Promise.all([
+  const [stats, agents, alerts, health] = await Promise.all([
     api("/api/v1/stats"),
     api("/api/v1/agents"),
     api("/api/v1/alerts?limit=10"),
+    api("/api/v1/health").catch(() => ({})),
   ]);
   const online = agents.filter((a) => a.last_seen_ms && Date.now() - a.last_seen_ms < 120000).length;
   const unacked = alerts.filter((a) => !a.acked_ms).length;
@@ -288,7 +289,7 @@ async function pageDashboard(view) {
       card(stats.enrollment_keys, "active enroll keys") +
     "</div>" +
     "<div class='grid2'>" +
-      "<div><h2>Agents</h2>" + agentTable(agents) + "</div>" +
+      "<div><h2>Agents</h2>" + agentTable(agents, health.version) + "</div>" +
       "<div><h2>Live event stream</h2><div id='ticker' class='ticker'>" +
         "<div class='empty'>waiting for events…</div></div></div>" +
     "</div>" +
@@ -315,10 +316,10 @@ function card(num, lbl, id) {
     "</div><div class='lbl'>" + esc(lbl) + "</div></div>";
 }
 
-function agentTable(agents) {
+function agentTable(agents, serverVersion) {
   if (!agents.length) return "<div class='empty'>No agents enrolled yet. Mint a key with " +
     "<code>sentinel-server new-key</code> and run <code>sentinel-agent enroll</code>.</div>";
-  return "<table><tr><th></th><th>agent</th><th>hostname</th><th>last seen</th><th>rss</th></tr>" +
+  return "<table><tr><th></th><th>agent</th><th>hostname</th><th>last seen</th><th>rss</th><th>version</th></tr>" +
     agents.map((a) => {
       const on = a.last_seen_ms && Date.now() - a.last_seen_ms < 120000;
       const dot = a.last_seen_ms ? (on ? "on" : "off") : "unknown";
@@ -327,8 +328,20 @@ function agentTable(agents) {
         "<td class='mono'>" + esc(a.agent_id.slice(0, 13)) + "…</td>" +
         "<td>" + esc(a.hostname || "—") + "</td>" +
         "<td>" + ago(a.last_seen_ms) + "</td>" +
-        "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td></tr>";
+        "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td>" +
+        "<td>" + verCell(a, serverVersion) + "</td></tr>";
     }).join("") + "</table>";
+}
+
+/// M15: version cell shared by both agent tables — drift badge when the
+/// agent's reported build differs from the server's, "—" when it never
+/// reported one (pre-M15 agent).
+function verCell(a, serverVersion) {
+  const ver = a.agent_version;
+  if (!ver) return "<span class='dim' title='never reported a version (pre-M15 agent?)'>—</span>";
+  if (serverVersion && ver !== serverVersion)
+    return "<span class='badge lvl-med' title='server is " + esc(serverVersion) + "'>⚠ " + esc(ver) + "</span>";
+  return "<span class='mono dim'>" + esc(ver) + "</span>";
 }
 
 function alertsTable(alerts, compact) {
@@ -445,10 +458,12 @@ async function pageAlerts(view) {
 
 async function pageAgents(view) {
   setActiveNav("agents");
-  const [agents, fleet] = await Promise.all([
+  const [agents, fleet, health] = await Promise.all([
     api("/api/v1/agents"),
     api("/api/v1/cves/fleet").catch(() => []),
+    api("/api/v1/health").catch(() => ({})),
   ]);
+  const serverVersion = health.version;
   const hits = {};
   // /cves/fleet returns {feeds_loaded, suites, agents} since G5; the old
   // bare-array shape is still accepted. cve_hits is a plain count now; older
@@ -469,6 +484,7 @@ async function pageAgents(view) {
       { label: "last seen", num: true, val: (a) => a.last_seen_ms || 0 },
       { label: "CVE hits", num: true, val: (a) => hits[a.agent_id] },
       { label: "rss", num: true, val: (a) => a.last_rss_kb },
+      { label: "version", val: (a) => a.agent_version || "" },
       { label: "", val: () => "" },
     ], agents, (a) => {
       const on = a.last_seen_ms && Date.now() - a.last_seen_ms < 120000;
@@ -484,6 +500,7 @@ async function pageAgents(view) {
         "<td>" + (h === undefined ? "<span class='dim'>no feed/inventory</span>" :
           (h > 0 ? "<b class='err'>" + h + "</b>" : "<span class='ok'>0</span>")) + "</td>" +
         "<td>" + (a.last_rss_kb ? Math.round(a.last_rss_kb / 1024) + " MB" : "—") + "</td>" +
+        "<td>" + verCell(a, serverVersion) + "</td>" +
         (isAdmin() ? "<td><button class='danger' data-del-agent='" + esc(a.agent_id) + "'>delete</button></td>" : "") +
         "</tr>";
     });

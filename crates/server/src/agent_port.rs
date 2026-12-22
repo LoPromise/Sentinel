@@ -28,6 +28,11 @@ use crate::scanner;
 
 const MAX_LINE_BYTES: usize = 1 << 20; // 1 MiB per NDJSON message
 
+/// M15: the server's build version — the reference each agent's reported
+/// version is compared against for drift flagging (also served via
+/// /api/v1/health so the UI can flag drift client-side).
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Clone)]
 pub struct AgentPort {
     pub tls: Arc<rustls::ServerConfig>,
@@ -133,11 +138,12 @@ impl AgentPort {
             .await?
             .context("agent closed before Hello")?;
         let msg: AgentMsg = serde_json::from_str(&line).context("malformed Hello JSON")?;
-        let (agent_id, _hostname) = match msg {
+        let (agent_id, _hostname, agent_version) = match msg {
             AgentMsg::Hello {
                 agent_id,
                 hostname,
                 version,
+                agent_version,
             } => {
                 if version != PROTOCOL_VERSION {
                     let _ = send_msg(
@@ -151,7 +157,7 @@ impl AgentPort {
                     .await;
                     bail!("protocol version mismatch (agent {version})");
                 }
-                (agent_id, hostname)
+                (agent_id, hostname, agent_version)
             }
             other => {
                 let _ = send_msg(
@@ -219,6 +225,32 @@ impl AgentPort {
             ts_ms: sentinel_common::now_ms().max(0) as u64,
             rss_kb: None,
         });
+
+        // M15: fleet version awareness — store the reported build version
+        // (pre-M15 agents send none; keep the last known value) and flag
+        // drift against the server's own version.
+        if let Some(v) = &agent_version {
+            let _ = self.db_tx.try_send(DbWrite::AgentVersion {
+                agent_id: agent_id.clone(),
+                version: v.clone(),
+            });
+            if v != SERVER_VERSION {
+                warn!(
+                    agent = %agent_id,
+                    reported = %v,
+                    server = SERVER_VERSION,
+                    "agent version drift"
+                );
+                let _ = self.db_tx.try_send(DbWrite::Alerts {
+                    alerts: vec![db::version_drift_alert(
+                        &agent_id,
+                        v,
+                        SERVER_VERSION,
+                        sentinel_common::now_ms().max(0),
+                    )],
+                });
+            }
+        }
 
         // M13: recovery hook — the agent may have been watched offline. Clear
         // the watch state and fire agent_online (the sweep's recovered-agents
