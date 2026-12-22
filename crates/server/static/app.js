@@ -1091,12 +1091,60 @@ async function pageUsers(view) {
   };
 }
 
+/* M13: channel editor rows for the notification settings (Settings page) */
+function chanRowHtml(ch) {
+  ch = ch || {};
+  const t = ch.type || "webhook";
+  const e1 = t === "mqtt" ? ch.username || "" : ch.token || "";
+  const e2 = t === "mqtt" ? ch.password || "" : ch.priority != null ? String(ch.priority) : "";
+  const p1 = t === "mqtt" ? "username" : "token";
+  const p2 = t === "mqtt" ? "password" : "priority (0-255)";
+  return "<div class='filters nchan' style='margin-bottom:8px'>" +
+    "<select class='n-type'>" +
+      ["webhook", "ntfy", "mqtt"].map((x) => "<option value='" + x + "'" + (x === t ? " selected" : "") + ">" + x + "</option>").join("") +
+    "</select>" +
+    "<input class='n-url' style='min-width:240px' placeholder='url' value='" + esc(ch.url || "") + "'>" +
+    "<input class='n-topic' style='min-width:140px' placeholder='topic' value='" + esc(ch.topic || "") + "'>" +
+    "<input class='n-e1' style='min-width:120px' placeholder='" + p1 + "' value='" + esc(e1) + "'>" +
+    "<input class='n-e2' style='min-width:120px' placeholder='" + p2 + "' value='" + esc(e2) + "'>" +
+    "<button class='n-rm danger'>remove</button>" +
+  "</div>";
+}
+
+function chanFromRow(row) {
+  const t = row.querySelector(".n-type").value;
+  const url = row.querySelector(".n-url").value.trim();
+  const topic = row.querySelector(".n-topic").value.trim();
+  const e1 = row.querySelector(".n-e1").value.trim();
+  const e2 = row.querySelector(".n-e2").value.trim();
+  if (t === "webhook") return { type: "webhook", url };
+  if (t === "ntfy") {
+    const c = { type: "ntfy", url, topic };
+    if (e1) c.token = e1;
+    const p = parseInt(e2, 10);
+    if (e2 && !isNaN(p)) c.priority = p;
+    return c;
+  }
+  const c = { type: "mqtt", url, topic };
+  if (e1) c.username = e1;
+  if (e2) c.password = e2;
+  return c;
+}
+
 async function pageSettings(view) {
   setActiveNav("settings");
   const [health, stats] = await Promise.all([
     api("/api/v1/health"),
     api("/api/v1/stats"),
   ]);
+  // M13: admin-only config editors (settings table, hot-reloaded).
+  let notifyCfg = null, watchCfg = null;
+  if (isAdmin()) {
+    [notifyCfg, watchCfg] = await Promise.all([
+      api("/api/v1/settings/notify").catch(() => null),
+      api("/api/v1/settings/watch").catch(() => null),
+    ]);
+  }
   let keysHtml = "";
   if (isAdmin()) {
     const keys = await api("/api/v1/enrollment_keys").catch(() => []);
@@ -1122,6 +1170,37 @@ async function pageSettings(view) {
     keysHtml = "<h2>Enrollment keys</h2><p class='dim'>read-only role — key management requires admin</p>";
   }
 
+  // M13: agent watch + notification channels (admin; settings table).
+  let cfgHtml = "";
+  if (isAdmin() && notifyCfg && watchCfg) {
+    cfgHtml =
+      "<h2>Agent watch</h2>" +
+      "<p class='dim'>An agent that stops heartbeating fires an <code>agent_offline</code> alert (level 10) " +
+      "through the notification channels; <code>agent_online</code> (level 3) fires when it returns. " +
+      "An agent enrolled but never connected alerts as a ghost. Threshold = factor × heartbeat; the watch " +
+      "state lives in the database and survives restarts.</p>" +
+      "<div class='filters'>" +
+        "<label style='display:inline-flex;gap:6px;align-items:center'><input type='checkbox' id='w-en'" + (watchCfg.enabled ? " checked" : "") + "> enabled</label>" +
+        "<label>heartbeat_secs <input id='w-hb' type='number' min='5' max='3600' value='" + watchCfg.heartbeat_secs + "' size='5'></label>" +
+        "<label>offline_after_factor <input id='w-f' type='number' min='1' max='1000' value='" + watchCfg.offline_after_factor + "' size='5'></label>" +
+        "<label>sweep_interval_secs <input id='w-si' type='number' min='5' max='3600' value='" + watchCfg.sweep_interval_secs + "' size='5'></label>" +
+        "<button id='w-save' class='primary'>Save watch</button>" +
+      "</div>" +
+      "<p class='dim' style='font-size:12px'>heartbeat_secs must match the agents' [agent] heartbeat_secs. " +
+      "sweep_interval_secs takes effect on restart; everything else is hot.</p>" +
+      "<h2>Alert notifications</h2>" +
+      "<p class='dim'>Fanout for fresh alerts: webhook (JSON POST), ntfy, or MQTT (plain TCP, " +
+      "<code class='mono'>mqtt://host[:port]</code>). A saved config goes live within ~5 s — no restart. " +
+      "Secrets are stored server-side in the settings table.</p>" +
+      "<div class='filters'><label>min_level <select id='n-ml'>" +
+        Array.from({ length: 16 }, (_, l) => "<option value='" + l + "'" + (l === notifyCfg.min_level ? " selected" : "") + ">" + l + "</option>").join("") +
+      "</select></label><span class='dim' style='font-size:12px;align-self:center'>only alerts with level ≥ min_level are notified</span></div>" +
+      "<div id='n-chans'>" +
+        (notifyCfg.channels.length ? notifyCfg.channels.map((c) => chanRowHtml(c)).join("") : "<div class='empty'>no channels</div>") +
+      "</div>" +
+      "<div class='filters'><button id='n-add'>Add channel</button><button id='n-save' class='primary'>Save notifications</button></div>";
+  }
+
   view.innerHTML =
     "<h1>Settings</h1>" +
     descHtml("settings") +
@@ -1141,6 +1220,7 @@ async function pageSettings(view) {
     "<label style='display:inline-flex;gap:8px;align-items:center'>" +
       "<input type='checkbox' id='s-desc'" + (state.uiDesc ? " checked" : "") + (isAdmin() ? "" : " disabled") + ">" +
       " Page descriptions — switch off for the quick view (no per-page help text)</label>" +
+    cfgHtml +
     "<h2>Feeds</h2>" +
     "<p class='dim'>CVE matching uses debsecan feeds stored server-side. Refresh with " +
     "<code class='mono'>sentinel-server refresh-feeds</code> (or the CLI equivalent); NVD scores enrich matches when a key is configured.</p>" +
@@ -1194,6 +1274,57 @@ async function pageSettings(view) {
         }
       };
     });
+  }
+  // M13: agent watch + notification channel bindings.
+  if (watchCfg) {
+    const wb = $("#w-save");
+    if (wb) wb.onclick = async () => {
+      try {
+        await api("/api/v1/settings/watch", { method: "PUT", body: {
+          enabled: $("#w-en").checked,
+          heartbeat_secs: parseInt($("#w-hb").value, 10),
+          offline_after_factor: parseInt($("#w-f").value, 10),
+          sweep_interval_secs: parseInt($("#w-si").value, 10),
+        }});
+        loadView();
+      } catch (e) { alert(e.message); }
+    };
+  }
+  if (notifyCfg) {
+    const bindRow = (row) => {
+      row.querySelector(".n-type").onchange = (e) => {
+        const url = row.querySelector(".n-url").value;
+        const topic = row.querySelector(".n-topic").value;
+        const tmp = document.createElement("div");
+        tmp.innerHTML = chanRowHtml({ type: e.target.value, url, topic });
+        const fresh = tmp.firstElementChild;
+        row.replaceWith(fresh);
+        bindRow(fresh);
+      };
+      row.querySelector(".n-rm").onclick = () => row.remove();
+    };
+    $$("#n-chans .nchan").forEach(bindRow);
+    const ab = $("#n-add");
+    if (ab) ab.onclick = () => {
+      const empty = $("#n-chans .empty");
+      if (empty) empty.remove();
+      const tmp = document.createElement("div");
+      tmp.innerHTML = chanRowHtml({});
+      const row = tmp.firstElementChild;
+      $("#n-chans").appendChild(row);
+      bindRow(row);
+    };
+    const nb = $("#n-save");
+    if (nb) nb.onclick = async () => {
+      const chans = $$("#n-chans .nchan").map(chanFromRow).filter((c) => c.url);
+      try {
+        await api("/api/v1/settings/notify", { method: "PUT", body: {
+          min_level: parseInt($("#n-ml").value, 10),
+          channels: chans,
+        }});
+        loadView();
+      } catch (e) { alert(e.message); }
+    };
   }
   const sd = $("#s-desc");
   if (sd && isAdmin()) sd.onchange = async (e) => {

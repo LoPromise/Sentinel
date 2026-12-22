@@ -83,5 +83,7 @@ The machine-readable spec is generated with utoipa:
 | Route | |
 |-------|--|
 | `GET /api/v1/ui/settings` / `PUT` | UI preferences (server-side) |
+| `GET /api/v1/settings/notify` / `PUT` | notification channels + min_level (admin, hot-reloaded) |
+| `GET /api/v1/settings/watch` / `PUT` | agent-watch thresholds (admin) |
 | `GET /api/v1/ws` | WebSocket: live agent status + alerts |
 | `GET /api/v1/openapi.json` / `GET /api/v1/docs` | spec + Swagger UI |

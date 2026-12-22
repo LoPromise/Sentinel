@@ -210,6 +210,31 @@ impl AgentPort {
         info!(agent = %agent_id, %cn, "agent connected");
         self.broadcast_agent(&agent_id, "connected");
 
+        // M13: a connect is a sign of life — stamp it, so a just-restarted
+        // agent (first heartbeat still 30 s out, last_seen_ms possibly
+        // NULL) is not swept as a ghost between Hello and its first
+        // heartbeat.
+        let _ = self.db_tx.try_send(DbWrite::Heartbeat {
+            agent_id: agent_id.clone(),
+            ts_ms: sentinel_common::now_ms().max(0) as u64,
+            rss_kb: None,
+        });
+
+        // M13: recovery hook — the agent may have been watched offline. Clear
+        // the watch state and fire agent_online (the sweep's recovered-agents
+        // pass is the safety net for any hook this misses).
+        let recovered_offline_ms = {
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            db::watch_clear(&conn, &agent_id).unwrap_or(None)
+        };
+        if let Some(offline_ms) = recovered_offline_ms {
+            let now = sentinel_common::now_ms().max(0) as i64;
+            let silent = ((now - offline_ms.max(0)) / 1000).max(0) as u64;
+            let _ = self.db_tx.try_send(DbWrite::Alerts {
+                alerts: vec![db::watch_online_alert(&agent_id, silent, now)],
+            });
+        }
+
         // M4 (§4.8): registry entry + command forwarder. The writer moves
         // into this task; everything server->agent from here on (SCA
         // policies, scan verdicts, active-response commands) goes through

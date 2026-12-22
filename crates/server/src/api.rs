@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use crate::advisory;
 use crate::certs::Pki;
+use crate::config::{NotificationsConfig, NotifyChannel, WatchConfig};
 use crate::db;
 use crate::debsecan;
 use crate::rules;
@@ -75,6 +76,11 @@ pub struct ApiState {
     pub data_dir: PathBuf,
     /// True while a feed refresh (timer or manual) is in flight.
     pub refreshing: Arc<AtomicBool>,
+    /// M13: effective notification config (settings table when the GUI
+    /// wrote it, else the config file) — GET /settings/notify fallback.
+    pub notify_cfg: crate::config::NotificationsConfig,
+    /// M13: effective agent-watch config — GET /settings/watch fallback.
+    pub watch_cfg: crate::config::WatchConfig,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -127,6 +133,15 @@ pub fn router(state: ApiState) -> Router {
         .route(
             "/api/v1/ui/settings",
             get(ui_settings_get).put(ui_settings_put),
+        )
+        // M13: GUI-editable notification + agent-watch config
+        .route(
+            "/api/v1/settings/notify",
+            get(settings_notify_get).put(settings_notify_put),
+        )
+        .route(
+            "/api/v1/settings/watch",
+            get(settings_watch_get).put(settings_watch_put),
         )
         // M5 auth (§4.9)
         .route("/api/v1/auth/login", post(auth_login))
@@ -397,6 +412,15 @@ fn db_err() -> axum::response::Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(serde_json::json!({ "error": "db" })),
+    )
+        .into_response()
+}
+
+/// 400 with a JSON error message (M13: settings validation etc.).
+fn bad(msg: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": msg })),
     )
         .into_response()
 }
@@ -1867,6 +1891,172 @@ async fn ui_settings_put(
     Json(serde_json::json!({ "descriptions": descriptions })).into_response()
 }
 
+// --- M13: notification + agent-watch settings (GUI-editable) ---
+
+/// GET /api/v1/settings/notify — admin: the effective notification config.
+/// The settings table when the GUI wrote it, else the config-file values.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/notify",
+    tag = "settings",
+    responses((status = 200, description = "notification config"), (status = 403, description = "admin role required")),
+)]
+async fn settings_notify_get(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let cfg = db::get_setting(&conn, "notify")
+        .and_then(|j| serde_json::from_str::<NotificationsConfig>(&j).ok())
+        .unwrap_or_else(|| st.notify_cfg.clone());
+    drop(conn);
+    Json(cfg).into_response()
+}
+
+/// PUT /api/v1/settings/notify — admin: validate and store. The notifier
+/// drain thread re-reads the key within one tick (~5 s); no restart needed.
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/notify",
+    tag = "settings",
+    request_body = NotificationsConfig,
+    responses((status = 200, description = "stored"), (status = 400, description = "invalid channel"), (status = 403, description = "admin role required")),
+)]
+async fn settings_notify_put(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Json(cfg): Json<NotificationsConfig>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    if cfg.min_level > 15 {
+        return bad("min_level must be 0..=15");
+    }
+    for ch in &cfg.channels {
+        match ch {
+            NotifyChannel::Webhook { url, .. } => {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return bad("webhook url must be http:// or https://");
+                }
+            }
+            NotifyChannel::Ntfy { url, topic, .. } => {
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    return bad("ntfy url must be http:// or https://");
+                }
+                if topic.trim().is_empty() {
+                    return bad("ntfy channel needs a topic");
+                }
+            }
+            NotifyChannel::Mqtt { url, topic, .. } => {
+                if !url.starts_with("mqtt://") {
+                    return bad("mqtt url must be mqtt://host[:port]");
+                }
+                if topic.trim().is_empty() {
+                    return bad("mqtt channel needs a topic");
+                }
+            }
+        }
+    }
+    let json = match serde_json::to_string(&cfg) {
+        Ok(j) => j,
+        Err(e) => return bad(&format!("serialize failed: {e}")),
+    };
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    if let Err(e) = db::set_setting(&conn, "notify", &json) {
+        warn!("notify settings write failed: {e}");
+        return db_err();
+    }
+    drop(conn);
+    info!(
+        channels = cfg.channels.len(),
+        min_level = cfg.min_level,
+        "notification config stored (GUI)"
+    );
+    Json(cfg).into_response()
+}
+
+/// GET /api/v1/settings/watch — admin: the effective agent-watch config.
+#[utoipa::path(
+    get,
+    path = "/api/v1/settings/watch",
+    tag = "settings",
+    responses((status = 200, description = "agent-watch config"), (status = 403, description = "admin role required")),
+)]
+async fn settings_watch_get(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    let cfg = db::get_setting(&conn, "watch")
+        .and_then(|j| serde_json::from_str::<WatchConfig>(&j).ok())
+        .unwrap_or_else(|| st.watch_cfg.clone());
+    drop(conn);
+    Json(cfg).into_response()
+}
+
+/// PUT /api/v1/settings/watch — admin: validate and store. The sweep re-reads
+/// the key every tick (sweep_interval_secs itself needs a restart).
+#[utoipa::path(
+    put,
+    path = "/api/v1/settings/watch",
+    tag = "settings",
+    request_body = WatchConfig,
+    responses((status = 200, description = "stored"), (status = 400, description = "invalid value"), (status = 403, description = "admin role required")),
+)]
+async fn settings_watch_put(
+    State(st): State<ApiState>,
+    sess: Option<axum::extract::Extension<crate::auth::Session>>,
+    Json(cfg): Json<WatchConfig>,
+) -> axum::response::Response {
+    if let Err(r) = admin_gate(sess) {
+        return r;
+    }
+    if !(5..=3600).contains(&cfg.heartbeat_secs) {
+        return bad("heartbeat_secs must be 5..=3600 (match the agents' [agent] heartbeat_secs)");
+    }
+    if !(1..=1000).contains(&cfg.offline_after_factor) {
+        return bad("offline_after_factor must be 1..=1000");
+    }
+    if !(5..=3600).contains(&cfg.sweep_interval_secs) {
+        return bad("sweep_interval_secs must be 5..=3600");
+    }
+    let json = match serde_json::to_string(&cfg) {
+        Ok(j) => j,
+        Err(e) => return bad(&format!("serialize failed: {e}")),
+    };
+    let conn = match st.db.lock() {
+        Ok(c) => c,
+        Err(_) => return db_err(),
+    };
+    if let Err(e) = db::set_setting(&conn, "watch", &json) {
+        warn!("watch settings write failed: {e}");
+        return db_err();
+    }
+    drop(conn);
+    info!(
+        enabled = cfg.enabled,
+        offline_after_secs = cfg.offline_after_factor * cfg.heartbeat_secs,
+        "agent-watch config stored (GUI)"
+    );
+    Json(cfg).into_response()
+}
+
 #[derive(Serialize)]
 struct PatchRunRow {
     request_id: String,
@@ -3021,6 +3211,7 @@ async fn docs_html() -> axum::response::Response {
  (name = "active_response", description = "push scripts to live agents + execution log"),
  (name = "patch", description = "scheduled apt auto-patch: config, run history, on-demand trigger"),
  (name = "ui", description = "server UI preferences"),
+ (name = "settings", description = "GUI-editable notification + agent-watch config"),
  (name = "enrollment", description = "agent enrollment and enrollment keys"),
  (name = "auth", description = "session login/logout/me"),
  (name = "rules", description = "loaded decoder/rule sets"),
@@ -3041,6 +3232,7 @@ async fn docs_html() -> axum::response::Response {
  users_list, users_create, users_delete, users_set_password,
  patch_config_get, patch_config_put, patch_runs, patch_run, patch_hosts, patch_host_put, stats_vulns,
  ui_settings_get, ui_settings_put,
+ settings_notify_get, settings_notify_put, settings_watch_get, settings_watch_put,
  openapi_json, docs_html
  ),
  components(schemas(
@@ -3057,7 +3249,10 @@ async fn docs_html() -> axum::response::Response {
  PatchConfigReq,
  PatchRunReq,
  PatchHostReq,
- UiSettingsReq
+ UiSettingsReq,
+ crate::config::NotificationsConfig,
+ crate::config::NotifyChannel,
+ crate::config::WatchConfig
  ))
 )]
 pub struct ApiDoc;

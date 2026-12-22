@@ -215,6 +215,10 @@ CREATE TABLE IF NOT EXISTS users (
     role          TEXT NOT NULL DEFAULT 'viewer',
     created_ms    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_watch (
+    agent_id   TEXT PRIMARY KEY,
+    offline_ms INTEGER NOT NULL
+);
 ";
 
 /// One queued event row (payload already serialized to JSON text).
@@ -634,10 +638,12 @@ fn flush(
     let mut guard = match conn.lock() {
         Ok(g) => g,
         Err(e) => {
-            warn!("db lock poisoned: {e}; dropping {} writes", buf.len());
-            buf.clear();
-            *rows_pending = 0;
-            return;
+            // Poison only means "some task panicked while holding the lock" —
+            // the Connection itself is fine. Clear + recover and keep writing
+            // instead of dropping every buffered alert.
+            warn!("db lock poisoned: {e}; recovering (into_inner)");
+            conn.clear_poison();
+            e.into_inner()
         }
     };
     let tx = match guard.transaction() {
@@ -1652,6 +1658,7 @@ pub struct AgentDeleteCounts {
     pub active_response_log: usize,
     pub patch_runs: usize,
     pub vuln_stats: usize,
+    pub agent_watch: usize,
     pub agent_row: bool,
 }
 
@@ -1666,6 +1673,7 @@ impl AgentDeleteCounts {
             + self.active_response_log
             + self.patch_runs
             + self.vuln_stats
+            + self.agent_watch
     }
 }
 
@@ -1687,6 +1695,7 @@ pub fn delete_agent(conn: &Connection, agent_id: &str) -> Result<AgentDeleteCoun
         active_response_log: del("DELETE FROM active_response_log WHERE agent_id = ?1")?,
         patch_runs: del("DELETE FROM patch_runs WHERE agent_id = ?1")?,
         vuln_stats: del("DELETE FROM vuln_stats WHERE agent_id = ?1")?,
+        agent_watch: del("DELETE FROM agent_watch WHERE agent_id = ?1")?,
         agent_row: conn.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])? == 1,
     };
     // M11: delete also revokes — the cert stays cryptographically valid until
@@ -1927,6 +1936,121 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
         params![key, value],
     )?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M13 agent watch: silent-agent sweep state + synthetic alert constructors.
+// ---------------------------------------------------------------------------
+
+/// One agent row the M13 sweep considers silent: a stale heartbeat, or
+/// enrolled but never connected (`last_seen_ms` NULL). `watched` = an
+/// `agent_watch` row exists, i.e. the offline alert already fired.
+#[derive(Debug, Clone)]
+pub struct SilentAgent {
+    pub agent_id: String,
+    pub last_seen_ms: Option<i64>,
+    pub enrolled_ms: i64,
+    pub watched: bool,
+}
+
+/// Agents whose last sign of life (heartbeat, else enrollment) is older than
+/// `threshold_ms`, joined with their watch state.
+pub fn agents_silent(conn: &Connection, threshold_ms: i64) -> Result<Vec<SilentAgent>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.agent_id, a.last_seen_ms, a.enrolled_ms, (w.agent_id IS NOT NULL)
+         FROM agents a LEFT JOIN agent_watch w ON w.agent_id = a.agent_id
+         WHERE COALESCE(a.last_seen_ms, a.enrolled_ms) < ?1",
+    )?;
+    let rows = stmt.query_map(params![threshold_ms], |r| {
+        Ok(SilentAgent {
+            agent_id: r.get(0)?,
+            last_seen_ms: r.get(1)?,
+            enrolled_ms: r.get(2)?,
+            watched: r.get(3)?,
+        })
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Watched agents that are no longer silent (the heartbeat resumed between
+/// sweeps, or the connect hook missed the recovery) — the sweep's safety net.
+pub fn agents_recovered(conn: &Connection, threshold_ms: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT w.agent_id FROM agent_watch w
+         JOIN agents a ON a.agent_id = w.agent_id
+         WHERE COALESCE(a.last_seen_ms, a.enrolled_ms) >= ?1",
+    )?;
+    let rows = stmt.query_map(params![threshold_ms], |r| r.get::<_, String>(0))?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Mark an agent offline-alerted. Returns true when the row is NEW (the
+/// caller fires `agent_offline`); false when it was already watched.
+pub fn watch_mark_offline(conn: &Connection, agent_id: &str, now_ms: i64) -> Result<bool> {
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO agent_watch(agent_id, offline_ms) VALUES (?1, ?2)",
+        params![agent_id, now_ms],
+    )?;
+    Ok(n == 1)
+}
+
+/// Clear the watch state. Returns the removed row's `offline_ms` when a row
+/// existed (the caller fires `agent_online` with the silence duration).
+pub fn watch_clear(conn: &Connection, agent_id: &str) -> Result<Option<i64>> {
+    let removed: Option<i64> = conn
+        .query_row(
+            "DELETE FROM agent_watch WHERE agent_id = ?1 RETURNING offline_ms",
+            params![agent_id],
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(removed)
+}
+
+/// Synthetic alert for one watched agent going silent (level 10, group
+/// "agent", rule 0 — no rule fired; the sweep is the detector). `kind` is
+/// "offline" (stale heartbeat) or "ghost" (enrolled, never connected).
+pub fn watch_offline_alert(a: &SilentAgent, silent_secs: u64, ts_ms: i64) -> AlertIn {
+    let ghost = a.last_seen_ms.is_none();
+    let description = if ghost {
+        "agent enrolled but never connected".to_string()
+    } else {
+        format!("agent offline — no heartbeat for {silent_secs}s")
+    };
+    AlertIn {
+        agent_id: a.agent_id.clone(),
+        rule_id: 0,
+        level: 10,
+        group: "agent".into(),
+        description,
+        mitre: "[]".into(),
+        dedup_key: format!("agent_offline:{}", a.agent_id),
+        payload: serde_json::json!({
+            "kind": if ghost { "ghost" } else { "offline" },
+            "last_seen_ms": a.last_seen_ms,
+            "silent_secs": silent_secs,
+        })
+        .to_string(),
+        ts_ms,
+        window_ms: 86_400_000,
+    }
+}
+
+/// Synthetic alert for recovery (level 3): the watch row's age is the silence
+/// duration.
+pub fn watch_online_alert(agent_id: &str, silent_secs: u64, ts_ms: i64) -> AlertIn {
+    AlertIn {
+        agent_id: agent_id.to_string(),
+        rule_id: 0,
+        level: 3,
+        group: "agent".into(),
+        description: format!("agent online — heartbeat resumed after {silent_secs}s offline"),
+        mitre: "[]".into(),
+        dedup_key: format!("agent_online:{agent_id}"),
+        payload: serde_json::json!({ "silent_secs": silent_secs }).to_string(),
+        ts_ms,
+        window_ms: 86_400_000,
+    }
 }
 
 #[cfg(test)]
@@ -2465,6 +2589,90 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM vuln_stats", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_watch_sweep_lifecycle() {
+        let dir = std::env::temp_dir()
+            .join(format!("sentinel-dbtest-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let conn = open(&dir.join("test.db")).unwrap();
+
+        // one live agent (heartbeat 5 s ago), one silent (200 s ago),
+        // one ghost (enrolled 300 s ago, never connected)
+        let now = sentinel_common::now_ms().max(0) as i64;
+        conn.execute(
+            "INSERT INTO agents(agent_id, hostname, enrolled_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["a-live", "live", now - 10_000, now - 5_000],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO agents(agent_id, hostname, enrolled_ms, last_seen_ms) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["a-silent", "silent", now - 600_000, now - 200_000],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO agents(agent_id, hostname, enrolled_ms, last_seen_ms) VALUES (?1, ?2, ?3, NULL)",
+            rusqlite::params!["a-ghost", "ghost", now - 300_000],
+        ).unwrap();
+
+        let threshold = now - 120_000; // 4 × 30 s heartbeat
+
+        // sweep 1: the live agent is fine; silent + ghost are flagged
+        let silent = agents_silent(&conn, threshold).unwrap();
+        let ids: Vec<&str> = silent.iter().map(|s| s.agent_id.as_str()).collect();
+        assert_eq!(ids, vec!["a-silent", "a-ghost"]);
+        assert!(!silent.iter().any(|s| s.watched));
+        assert_eq!(
+            silent.iter().find(|s| s.agent_id == "a-ghost").unwrap().last_seen_ms,
+            None,
+            "ghost has no heartbeat — enrollment time is its last sign of life"
+        );
+
+        // mark offline: the first mark fires, the second is a no-op (dedup)
+        for s in &silent {
+            assert!(watch_mark_offline(&conn, &s.agent_id, now).unwrap());
+            assert!(!watch_mark_offline(&conn, &s.agent_id, now).unwrap());
+        }
+        assert!(agents_silent(&conn, threshold).unwrap().iter().all(|s| s.watched));
+
+        // the offline alert: level 10, rule 0, group "agent", 24 h dedup
+        let off = watch_offline_alert(&silent[0], 200, now);
+        assert_eq!(off.rule_id, 0);
+        assert_eq!(off.level, 10);
+        assert_eq!(off.group, "agent");
+        assert_eq!(off.dedup_key, "agent_offline:a-silent");
+        assert_eq!(off.window_ms, 86_400_000);
+        assert!(off.description.contains("200s"));
+        let ghost_alert = watch_offline_alert(
+            silent.iter().find(|s| s.agent_id == "a-ghost").unwrap(),
+            300,
+            now,
+        );
+        assert!(ghost_alert.description.contains("never connected"));
+
+        // a live agent that was never watched clears to nothing
+        assert!(watch_clear(&conn, "a-live").unwrap().is_none());
+
+        // recovery: heartbeat resumes past the threshold → watched + cleared
+        conn.execute(
+            "UPDATE agents SET last_seen_ms = ?2 WHERE agent_id = ?1",
+            rusqlite::params!["a-silent", now],
+        ).unwrap();
+        let recovered = agents_recovered(&conn, threshold).unwrap();
+        assert_eq!(recovered, vec!["a-silent".to_string()]);
+        let offline_ms = watch_clear(&conn, "a-silent").unwrap().unwrap();
+        assert!(offline_ms <= now);
+        assert!(watch_clear(&conn, "a-silent").unwrap().is_none());
+        let on = watch_online_alert("a-silent", 195, now);
+        assert_eq!(on.level, 3);
+        assert_eq!(on.dedup_key, "agent_online:a-silent");
+
+        // delete_agent cleans up the watch state
+        watch_mark_offline(&conn, "a-ghost", now).unwrap();
+        let counts = delete_agent(&conn, "a-ghost").unwrap();
+        assert!(counts.agent_watch >= 1);
+
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

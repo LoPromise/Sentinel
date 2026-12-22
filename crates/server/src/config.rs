@@ -27,6 +27,10 @@ pub struct ServerConfig {
     /// M5-3 alert notifications: webhook / ntfy / MQTT fanout.
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    /// M13 agent watch: silent-agent sweep → agent_offline / agent_online
+    /// alerts through the notification fanout.
+    #[serde(default)]
+    pub watch: WatchConfig,
     /// M6 retention (§4.6): age-based sweeps + WAL checkpointing.
     #[serde(default)]
     pub retention: RetentionConfig,
@@ -116,6 +120,7 @@ impl Default for ServerConfig {
             anomaly: AnomalyConfig::default(),
             auth: AuthConfig::default(),
             notifications: NotificationsConfig::default(),
+            watch: WatchConfig::default(),
             retention: RetentionConfig::default(),
             malware: MalwareConfig::default(),
             feeds: FeedsConfig::default(),
@@ -160,6 +165,39 @@ impl Default for RetentionConfig {
     }
 }
 
+/// M13 agent watch: an agent that stops heartbeating is itself an incident
+/// (host down, or someone killed it to go dark). The sweep compares each
+/// agent's `last_seen_ms` against `offline_after_factor × heartbeat_secs`;
+/// crossing the threshold fires an `agent_offline` alert (or `agent_online`
+/// on recovery) through the regular notification fanout. Agents that enrolled
+/// but never connected are watched by `enrolled_ms` instead — same alert,
+/// "never connected" flavour — so the enrolled-vs-ghost question answers
+/// itself. State lives in `agent_watch`: a row means "offline alert fired",
+/// which dedupes repeats and survives server restarts.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub struct WatchConfig {
+    pub enabled: bool,
+    /// Expected agent heartbeat cadence. Keep it in step with the agents'
+    /// `[agent] heartbeat_secs` (default 30).
+    pub heartbeat_secs: u64,
+    /// Offline after `factor × heartbeat_secs` of silence (4 × 30 = 120 s).
+    pub offline_after_factor: u64,
+    /// How often the sweep runs.
+    pub sweep_interval_secs: u64,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            heartbeat_secs: 30,
+            offline_after_factor: 4,
+            sweep_interval_secs: 30,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,7 +223,7 @@ mod tests {
 
 /// Alert notification fanout (M5-3). Channels are best-effort: a dead
 /// endpoint logs a warning and never blocks or crashes the alert writer.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(default)]
 pub struct NotificationsConfig {
     /// Only alerts with level >= min_level are notified (0 = everything).
@@ -200,7 +238,7 @@ impl NotificationsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum NotifyChannel {
     /// POST the alert as JSON to an arbitrary HTTP(S) endpoint.

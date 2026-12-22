@@ -91,6 +91,36 @@ Channels are tagged enums: `Webhook { url, headers }` (POST JSON),
 `Ntfy { url, topic, token? }`, `Mqtt { … }`. Alerts at or above
 `min_level` fan out to every channel.
 
+### [watch]
+
+```toml
+[watch]
+enabled = true
+heartbeat_secs = 30        # match the agents' [agent] heartbeat_secs
+offline_after_factor = 4   # offline after 4 × heartbeat_secs (120 s default)
+sweep_interval_secs = 30   # sweep cadence (restart to change)
+```
+
+The server sweeps every `sweep_interval_secs`: an agent whose last sign of
+life — heartbeat, or enrollment time when it never connected — is older
+than `offline_after_factor × heartbeat_secs` fires an `agent_offline`
+alert (level 10, group `agent`); when the heartbeat resumes, `agent_online`
+(level 3) fires. An agent enrolled but never connected is flagged as a
+ghost. The watch state lives in the database (`agent_watch` table), so
+dedup and recovery survive restarts, and both alerts flow through the
+same notification fanout as detection alerts.
+
+### GUI-editable config
+
+`[notifications]` and `[watch]` are editable from the web UI (Settings
+page) via `GET/PUT /api/v1/settings/notify` and
+`GET/PUT /api/v1/settings/watch` (admin). The settings table is
+authoritative: after the first GUI save, the settings rows win over the
+TOML values on every start. The notifier reloads within ~5 s; the sweep
+re-reads every tick (`sweep_interval_secs` itself needs a restart).
+Everything else — listen addresses, data dir, server names, anomaly,
+auth, retention, malware, feeds — stays file-only.
+
 ## sentinel-agent.toml
 
 Written by `sentinel-agent enroll`. Defaults:

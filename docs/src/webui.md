@@ -19,7 +19,7 @@ behind the session cookie).
 | `#/sca/{id}` | **SCA detail** — one agent's check results (host heading) |
 | `#/ar` | **Active Response** — push form + request log |
 | `#/users` | **Users** — user management (admin) |
-| `#/settings` | **Settings** — patch config, UI preferences (server-side via `/api/v1/ui/settings`), feed status |
+| `#/settings` | **Settings** — patch config, agent watch + notification channels (admin, hot-reloaded), UI preferences (server-side via `/api/v1/ui/settings`), feed status |
 
 ## Conventions
 

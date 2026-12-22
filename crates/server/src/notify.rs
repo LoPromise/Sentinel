@@ -17,14 +17,16 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rumqttc::{AsyncClient, MqttOptions, QoS};
+use rusqlite::Connection;
 use tokio::sync::mpsc as tmc;
 use tracing::{debug, info, warn};
 
 use crate::config::{NotificationsConfig, NotifyChannel};
-use crate::db::AlertNotice;
+use crate::db::{self, AlertNotice};
 
 const CHANNEL_CAP: usize = 256;
 const DRAIN_TICK: Duration = Duration::from_secs(5);
@@ -47,13 +49,44 @@ enum Delivery {
     Mqtt(tmc::Sender<String>),
 }
 
-/// Start the notifier if at least one channel is configured. Returns the
-/// sender the DB writer uses, or None (disabled). Must be called from a
-/// tokio runtime context (spawns the MQTT tasks).
-pub fn spawn_notifier(cfg: &NotificationsConfig) -> Option<mpsc::SyncSender<AlertNotice>> {
-    if !cfg.enabled() {
+/// Start the notifier. Returns the sender the DB writer uses, or None when
+/// there is nothing to run. Must be called from a tokio runtime context
+/// (spawns the MQTT tasks).
+///
+/// `db` (M13): when given, the drain thread re-reads the `notify` settings
+/// key every tick and rebuilds the deliveries on change — the GUI can add,
+/// edit or remove channels without a restart. The drain thread also starts
+/// with zero configured channels in that case, so a GUI PUT can enable
+/// notifications from nothing.
+pub fn spawn_notifier(
+    cfg: &NotificationsConfig,
+    db: Option<Arc<Mutex<Connection>>>,
+) -> Option<mpsc::SyncSender<AlertNotice>> {
+    if !cfg.enabled() && db.is_none() {
         return None;
     }
+    // The drain thread is a plain std thread, but rebuilding deliveries can
+    // spawn MQTT tasks — it needs the runtime handle captured here.
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    let current_json = serde_json::to_string(cfg).ok();
+    let deliveries = build_deliveries(cfg);
+    let (tx, rx) = mpsc::sync_channel::<AlertNotice>(CHANNEL_CAP);
+    let min_level = cfg.min_level;
+    let db2 = db.clone();
+    std::thread::Builder::new()
+        .name("notifier".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || run(handle, min_level, deliveries, rx, db2, current_json))
+        .ok()?;
+    info!(
+        channels = cfg.channels.len(),
+        min_level, "notifications enabled"
+    );
+    Some(tx)
+}
+
+/// Build the per-channel delivery sinks from a config snapshot.
+fn build_deliveries(cfg: &NotificationsConfig) -> Vec<Delivery> {
     let mut deliveries = Vec::with_capacity(cfg.channels.len());
     for ch in &cfg.channels {
         match ch {
@@ -92,26 +125,51 @@ pub fn spawn_notifier(cfg: &NotificationsConfig) -> Option<mpsc::SyncSender<Aler
             }
         }
     }
-    let (tx, rx) = mpsc::sync_channel::<AlertNotice>(CHANNEL_CAP);
-    let min_level = cfg.min_level;
-    std::thread::Builder::new()
-        .name("notifier".to_string())
-        .stack_size(256 * 1024)
-        .spawn(move || run(min_level, deliveries, rx))
-        .ok()?;
-    info!(
-        channels = cfg.channels.len(),
-        min_level, "notifications enabled"
-    );
-    Some(tx)
+    deliveries
 }
 
 /// Drain loop: filter by min_level, then deliver each notice to every channel.
-fn run(min_level: u8, deliveries: Vec<Delivery>, rx: mpsc::Receiver<AlertNotice>) {
+/// On the periodic timeout tick it re-reads the `notify` settings key (when a
+/// DB handle is available) and rebuilds the deliveries + filter on change —
+/// GUI edits go live within one tick. The settings read is scoped to the
+/// mutex guard and the rebuild happens outside it (under the captured
+/// runtime handle): rebuilding spawns MQTT tasks, and a panic there must
+/// not poison the DB lock.
+fn run(
+    handle: tokio::runtime::Handle,
+    mut min_level: u8,
+    mut deliveries: Vec<Delivery>,
+    rx: mpsc::Receiver<AlertNotice>,
+    db: Option<Arc<Mutex<Connection>>>,
+    mut current_json: Option<String>,
+) {
     loop {
         let notice = match rx.recv_timeout(DRAIN_TICK) {
             Ok(n) => n,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let changed: Option<String> = db.as_ref().and_then(|conn| {
+                    let g = conn.lock().ok()?;
+                    db::get_setting(&g, "notify")
+                        .filter(|j| Some(j) != current_json.as_ref())
+                });
+                if let Some(j) = changed {
+                    let _guard = handle.enter();
+                    match serde_json::from_str::<NotificationsConfig>(&j) {
+                        Ok(cfg) => {
+                            deliveries = build_deliveries(&cfg);
+                            min_level = cfg.min_level;
+                            current_json = Some(j);
+                            info!(
+                                channels = cfg.channels.len(),
+                                min_level,
+                                "notification config reloaded from settings"
+                            );
+                        }
+                        Err(e) => warn!("notify settings parse failed: {e}"),
+                    }
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if notice.level < min_level {

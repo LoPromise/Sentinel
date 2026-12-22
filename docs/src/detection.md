@@ -69,6 +69,18 @@ in a busy fleet come from here.
 custom headers), `Ntfy` (ntfy.sh or self-hosted, optional token), `Mqtt`.
 Every alert at or above the level floor goes to every channel.
 
+## Agent watch
+
+In a HIDS, "the agent went silent" is itself an incident — the host is
+down, or someone killed the agent to go dark. A server-side sweep compares
+each agent's last sign of life against `offline_after_factor ×
+heartbeat_secs` (`[watch]`): silence fires `agent_offline` (level 10),
+recovery fires `agent_online` (level 3). An agent enrolled but never
+connected is flagged as a ghost — the "who is actually enrolled" question
+answers itself. Both alerts carry rule 0 / group `agent` and flow through
+the notification fanout like any other alert; the watch state lives in the
+database, so it survives restarts.
+
 ## Validation
 
 The server validates the whole rule set at startup and **refuses to start

@@ -37,7 +37,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use certs::Pki;
-use config::ServerConfig;
+use config::{NotificationsConfig, ServerConfig, WatchConfig};
 use sentinel_common::SecretString;
 
 /// M6 leak check: heap-profiled allocator when built with `--features dhat`
@@ -536,9 +536,44 @@ async fn run(
     }
     let db = Arc::new(Mutex::new(conn));
     let (db_tx, db_rx) = mpsc::channel::<db::DbWrite>(2048);
-    // M5-3: alert notifications. None when no channels are configured, in
-    // which case the writer skips the notify hook entirely.
-    let notifier = notify::spawn_notifier(&cfg.notifications);
+    // M13: GUI-edited config lives in the settings table and wins over the
+    // TOML file (keys "notify" / "watch"). The TOML values seed the first
+    // start; after the first GUI save the settings rows are authoritative.
+    let notify_cfg = {
+        let conn = db.lock().expect("db lock poisoned");
+        match db::get_setting(&conn, "notify") {
+            Some(j) => match serde_json::from_str::<NotificationsConfig>(&j) {
+                Ok(c) => {
+                    info!("notifications: using settings-table config (GUI)");
+                    c
+                }
+                Err(e) => {
+                    warn!("notify settings parse failed: {e}");
+                    cfg.notifications.clone()
+                }
+            },
+            None => cfg.notifications.clone(),
+        }
+    };
+    let watch_cfg = {
+        let conn = db.lock().expect("db lock poisoned");
+        match db::get_setting(&conn, "watch") {
+            Some(j) => match serde_json::from_str::<WatchConfig>(&j) {
+                Ok(c) => {
+                    info!("agent watch: using settings-table config (GUI)");
+                    c
+                }
+                Err(e) => {
+                    warn!("watch settings parse failed: {e}");
+                    cfg.watch.clone()
+                }
+            },
+            None => cfg.watch.clone(),
+        }
+    };
+    // M5-3: alert notifications. The drain thread starts whenever a DB
+    // exists, so a GUI PUT can enable channels even when the TOML has none.
+    let notifier = notify::spawn_notifier(&notify_cfg, Some(Arc::clone(&db)));
     let writer = db::spawn_writer(Arc::clone(&db), db_rx, notifier);
     info!("sqlite at {}", db_path.display());
 
@@ -704,6 +739,89 @@ async fn run(
                     _ = ckpt.tick() => {
                         if tx.send(db::DbWrite::WalCheckpoint).await.is_err() {
                             break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // --- M13: agent watch — silent-agent sweep ---
+    // An agent whose last sign of life (heartbeat, else enrollment when it
+    // never connected) is older than offline_after_factor × heartbeat_secs
+    // fires an agent_offline alert (level 10, group "agent", rule 0 — no
+    // rule fired; the sweep is the detector). The `agent_watch` row dedupes
+    // repeats and survives restarts. When the heartbeat returns (connect
+    // hook, or this sweep's recovered pass) agent_online (level 3) fires.
+    // GUI edits land in the settings key "watch" and are re-read every tick;
+    // only sweep_interval_secs itself needs a restart to take effect.
+    {
+        let tx = db_tx.clone();
+        let dbw = Arc::clone(&db);
+        let mut shutdown = shutdown_rx.clone();
+        let wc0 = watch_cfg.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(wc0.sweep_interval_secs.max(1)));
+            loop {
+                tokio::select! {
+                    _ = agent_port::shutdown_now(&mut shutdown) => break,
+                    _ = tick.tick() => {
+                        let wc = {
+                            let conn = match dbw.lock() {
+                                Ok(c) => c,
+                                Err(_) => continue,
+                            };
+                            db::get_setting(&conn, "watch")
+                                .and_then(|j| serde_json::from_str::<WatchConfig>(&j).ok())
+                                .unwrap_or_else(|| wc0.clone())
+                        };
+                        if !wc.enabled {
+                            continue;
+                        }
+                        let threshold_ms = sentinel_common::now_ms().max(0) as i64
+                            - wc.offline_after_factor.max(1) as i64
+                                * wc.heartbeat_secs.max(1) as i64
+                                * 1000;
+                        let mut alerts = Vec::new();
+                        {
+                            let conn = match dbw.lock() {
+                                Ok(c) => c,
+                                Err(_) => continue,
+                            };
+                            for s in db::agents_silent(&conn, threshold_ms).unwrap_or_default() {
+                                if s.watched {
+                                    continue;
+                                }
+                                let now = sentinel_common::now_ms().max(0) as i64;
+                                if db::watch_mark_offline(&conn, &s.agent_id, now).unwrap_or(false)
+                                {
+                                    let last = s.last_seen_ms.unwrap_or(s.enrolled_ms).max(0);
+                                    alerts.push(db::watch_offline_alert(
+                                        &s,
+                                        ((now - last) / 1000).max(0) as u64,
+                                        now,
+                                    ));
+                                }
+                            }
+                            for id in
+                                db::agents_recovered(&conn, threshold_ms).unwrap_or_default()
+                            {
+                                if let Some(offline_ms) =
+                                    db::watch_clear(&conn, &id).unwrap_or(None)
+                                {
+                                    let now = sentinel_common::now_ms().max(0) as i64;
+                                    alerts.push(db::watch_online_alert(
+                                        &id,
+                                        ((now - offline_ms.max(0)) / 1000).max(0) as u64,
+                                        now,
+                                    ));
+                                }
+                            }
+                        }
+                        if !alerts.is_empty()
+                            && tx.send(db::DbWrite::Alerts { alerts }).await.is_err()
+                        {
+                            break; // writer gone — server shutting down
                         }
                     }
                 }
@@ -922,6 +1040,8 @@ async fn run(
         config_path,
         data_dir: cfg.data_dir.clone(),
         refreshing: Arc::clone(&feed_refreshing),
+        notify_cfg,
+        watch_cfg,
     });
     info!("API + dashboard: https://{api_addr}");
 

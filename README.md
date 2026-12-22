@@ -90,8 +90,9 @@ detections; verdicts stored and queryable.
 **Ops** — argon2id auth (admin/viewer roles, sessions, user management),
 server-issued CA with per-agent client certs and hybrid post-quantum TLS
 (X25519MLKEM768), retention sweeper + WAL checkpointing + vacuum, one-zip
-DR backup (DB snapshot + PKI + config) with `restore`, webhook/ntfy/MQTT
-alert notifications, OpenAPI
+DR backup (DB snapshot + PKI + config) with `restore`, agent-watch
+silent-agent alerts (`agent_offline`/`agent_online`), webhook/ntfy/MQTT
+alert notifications (GUI-editable, hot-reloaded), OpenAPI
 3.0 spec with Swagger UI, and a dependency-free embedded web dashboard.
 
 ## Layout
@@ -206,6 +207,9 @@ scan_engine = "auto"                  # auto | yara-x | libyara
 [notifications]
 min_level = 7
 channels = [{ ... }]                  # webhook / ntfy / mqtt fanout
+[watch]                               # silent-agent sweep (GUI-editable)
+enabled = true
+offline_after_factor = 4              # offline after 4 × heartbeat_secs
 ```
 
 `sentinel-agent.toml` (defaults in parentheses): `server`, `server_name`
