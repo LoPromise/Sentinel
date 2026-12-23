@@ -9,7 +9,7 @@
 //! technique-name lookup (attack-rs / embedded map) is deferred — we keep
 //! the ids so the UI can render them and M2+ can resolve names offline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -51,6 +51,117 @@ pub struct RuleDef {
     pub conditions: Vec<Condition>,
     pub mitre: Vec<String>,
     pub dedup_secs: u64,
+    /// M16: optional correlation gate — the rule also fires only when a
+    /// recent prior event (same agent) matches the spec.
+    pub correlation: Option<CorrelationSpec>,
+}
+
+/// M16: correlation spec attached to a rule. The rule's own conditions
+/// match the CURRENT line; the spec additionally requires a recent prior
+/// event on the same agent:
+/// - `after_decoder`: decoder of the prior event.
+/// - `window_ms`: how far back to look.
+/// - `after_field`: optional field name that must hold the SAME value in
+///   the prior event and the current line (e.g. src_ip).
+/// - `after_check`: optional (field, regex) that the PRIOR event's field
+///   must match (e.g. msg = "Failed password ...").
+pub struct CorrelationSpec {
+    pub after_decoder: String,
+    pub window_ms: i64,
+    pub after_field: Option<String>,
+    pub after_check: Option<(String, Regex)>,
+}
+
+/// M16: one recorded event in the correlator's per-agent ring.
+struct RecentEvent {
+    decoder: String,
+    fields: HashMap<String, String>,
+    ts_ms: i64,
+}
+
+/// M16: stateful correlation memory, keyed by agent id. Bounded: 64
+/// events per agent, 1 h TTL, 256 agents. The detection pass locks it
+/// briefly per event batch; reconnects keep state (the map is keyed by
+/// agent id and lives on the AgentPort, not the connection).
+pub struct Correlator {
+    by_agent: HashMap<String, VecDeque<RecentEvent>>,
+    last_seen: HashMap<String, i64>,
+}
+
+const CORR_MAX_PER_AGENT: usize = 64;
+const CORR_TTL_MS: i64 = 3_600_000;
+const CORR_MAX_AGENTS: usize = 256;
+
+impl Correlator {
+    pub fn new() -> Self {
+        Correlator {
+            by_agent: HashMap::new(),
+            last_seen: HashMap::new(),
+        }
+    }
+
+    /// Does a recent prior event satisfy the spec? Called BEFORE the
+    /// current line is recorded, so a line never correlates with itself.
+    fn matching_recent(
+        &self,
+        agent_id: &str,
+        spec: &CorrelationSpec,
+        current: &HashMap<String, String>,
+        ts_ms: i64,
+    ) -> bool {
+        let Some(ring) = self.by_agent.get(agent_id) else {
+            return false;
+        };
+        for ev in ring.iter().rev() {
+            if ts_ms - ev.ts_ms > spec.window_ms || ts_ms < ev.ts_ms {
+                continue; // too old, or clock skew from the agent
+            }
+            if ev.decoder != spec.after_decoder {
+                continue;
+            }
+            if let Some(f) = &spec.after_field {
+                match (current.get(f), ev.fields.get(f)) {
+                    (Some(a), Some(b)) if a == b => {}
+                    _ => continue,
+                }
+            }
+            if let Some((f, re)) = &spec.after_check {
+                match ev.fields.get(f) {
+                    Some(v) if re.is_match(v) => {}
+                    _ => continue,
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn record(&mut self, agent_id: &str, decoded: &DecodedLine, ts_ms: i64) {
+        // evict the least-recently-seen agent when the map overflows
+        if self.by_agent.len() >= CORR_MAX_AGENTS && !self.by_agent.contains_key(agent_id) {
+            if let Some(old) = self
+                .last_seen
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| k.clone())
+            {
+                self.by_agent.remove(&old);
+                self.last_seen.remove(&old);
+            }
+        }
+        let ring = self.by_agent.entry(agent_id.to_string()).or_default();
+        ring.push_back(RecentEvent {
+            decoder: decoded.decoder.clone(),
+            fields: decoded.fields.clone(),
+            ts_ms,
+        });
+        while ring.len() > CORR_MAX_PER_AGENT {
+            ring.pop_front();
+        }
+        // prune stale entries (cheap: rings are tiny)
+        ring.retain(|e| ts_ms - e.ts_ms <= CORR_TTL_MS);
+        self.last_seen.insert(agent_id.to_string(), ts_ms);
+    }
 }
 
 pub struct RuleSet {
@@ -99,8 +210,24 @@ impl RuleSet {
         None
     }
 
-    /// Run all rules against a decoded line. Returns 0..N alert candidates.
+    /// Run all rules against a decoded line (stateless — no correlation).
+    /// Test convenience wrapper; production goes through `evaluate_with`.
+    #[cfg(test)]
     pub fn evaluate(&self, agent_id: &str, line: &str) -> Vec<AlertCandidate> {
+        self.evaluate_with(&mut Correlator::new(), agent_id, line, 0)
+    }
+
+    /// M16: stateful detection pass. Decodes the line, gates rules with a
+    /// correlation spec against the correlator's recent history for this
+    /// agent, then records the line (AFTER the gate — a line can never
+    /// correlate with itself).
+    pub fn evaluate_with(
+        &self,
+        corr: &mut Correlator,
+        agent_id: &str,
+        line: &str,
+        ts_ms: i64,
+    ) -> Vec<AlertCandidate> {
         let decoded = match self.decode(line) {
             Some(d) => d,
             None => return Vec::new(),
@@ -112,6 +239,11 @@ impl RuleSet {
             }
             if !conditions_match(rule, &decoded.fields) {
                 continue;
+            }
+            if let Some(spec) = &rule.correlation {
+                if !corr.matching_recent(agent_id, spec, &decoded.fields, ts_ms) {
+                    continue;
+                }
             }
             let fields: serde_json::Map<String, Value> = decoded
                 .fields
@@ -129,6 +261,7 @@ impl RuleSet {
                 dedup_key: dedup_key(rule.id, agent_id, &decoded.fields),
             });
         }
+        corr.record(agent_id, &decoded, ts_ms);
         out
     }
 }
@@ -202,6 +335,23 @@ struct RawRule {
     dedup_secs: u64,
     #[serde(default)]
     conditions: Vec<RawCond>,
+    /// M16: optional correlation gate (single table, not an array).
+    #[serde(default)]
+    correlation: Option<RawCorrelation>,
+}
+
+#[derive(Deserialize)]
+struct RawCorrelation {
+    after_decoder: String,
+    window_secs: u64,
+    /// Field that must hold the same value in prior + current event.
+    #[serde(default)]
+    after_field: Option<String>,
+    /// (field, regex) the PRIOR event's field must match.
+    #[serde(default)]
+    after_check_field: Option<String>,
+    #[serde(default)]
+    after_check_regex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -358,15 +508,53 @@ pub fn load(rules_dir: &Path) -> Result<(RuleSet, ValidationReport)> {
                     });
                 }
             }
+            let rule_id = rr.id;
             rules.push(RuleDef {
                 id: rr.id,
                 level: rr.level,
-                group: rr.group,
-                description: rr.description,
-                decoder: rr.decoder,
+                group: rr.group.clone(),
+                description: rr.description.clone(),
+                decoder: rr.decoder.clone(),
                 conditions: conds,
-                mitre: rr.mitre,
+                mitre: rr.mitre.clone(),
                 dedup_secs: rr.dedup_secs,
+                correlation: rr.correlation.map(|rc| {
+                    if rc.window_secs == 0 {
+                        errors.push(format!(
+                            "rule {rule_id}: correlation window_secs must be > 0"
+                        ));
+                    }
+                    let after_check = match (rc.after_check_field, rc.after_check_regex) {
+                        (Some(f), Some(src)) => match Regex::new(&src) {
+                            Ok(re) => Some((f, re)),
+                            Err(e) => {
+                                errors.push(format!(
+                                    "rule {rule_id}: bad correlation after_check_regex: {e}"
+                                ));
+                                None
+                            }
+                        },
+                        (Some(_), None) => {
+                            errors.push(format!(
+                                "rule {rule_id}: correlation after_check_field needs after_check_regex"
+                            ));
+                            None
+                        }
+                        (None, Some(_)) => {
+                            errors.push(format!(
+                                "rule {rule_id}: correlation after_check_regex needs after_check_field"
+                            ));
+                            None
+                        }
+                        (None, None) => None,
+                    };
+                    CorrelationSpec {
+                        after_decoder: rc.after_decoder,
+                        window_ms: rc.window_secs.max(1) as i64 * 1000,
+                        after_field: rc.after_field,
+                        after_check,
+                    }
+                }),
             });
         }
     }
@@ -382,6 +570,14 @@ pub fn load(rules_dir: &Path) -> Result<(RuleSet, ValidationReport)> {
     for r in &rules {
         if r.decoder != "*" && !decoder_names.contains_key(r.decoder.as_str()) {
             errors.push(format!("rule {}: unknown decoder '{}'", r.id, r.decoder));
+        }
+        if let Some(spec) = &r.correlation {
+            if !decoder_names.contains_key(spec.after_decoder.as_str()) {
+                errors.push(format!(
+                    "rule {}: correlation after_decoder '{}' unknown",
+                    r.id, spec.after_decoder
+                ));
+            }
         }
     }
     if decoders.is_empty() {
@@ -572,5 +768,128 @@ kind = "wat"
         assert!(!report.ok());
         assert!(report.errors.len() >= 5, "{:?}", report.errors);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // M16: per-rule fixture harness. rules/fixtures/<id>.toml holds
+    // positive/negative cases (single lines, or ordered sequences for
+    // correlation rules) run through the REAL shipped rules: a rule fires
+    // iff the LAST line of a positive case produces a candidate for it, and
+    // never on the last line of a negative case. Completeness is enforced
+    // both ways: every shipped rule needs >= 1 fixture, and every fixture
+    // rule id must exist. Rules are where HIDS projects rot — this test is
+    // the rot detector.
+    // -------------------------------------------------------------------------
+
+    #[derive(serde::Deserialize)]
+    struct RawFixture {
+        rule: u32,
+        #[serde(default)]
+        positive: Vec<String>,
+        #[serde(default)]
+        negative: Vec<String>,
+        /// Ordered line sequences evaluated through one shared correlator;
+        /// the rule must fire on the LAST line.
+        #[serde(default)]
+        positive_seq: Vec<Vec<String>>,
+        #[serde(default)]
+        negative_seq: Vec<Vec<String>>,
+    }
+
+    #[test]
+    fn rule_fixtures_pass() {
+        let rules_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+        let (rs, report) = load(&rules_dir).unwrap();
+        assert!(
+            report.errors.is_empty(),
+            "shipped rules failed to load: {:?}",
+            report.errors
+        );
+
+        let fx_dir = rules_dir.join("fixtures");
+        let mut entries: Vec<_> = std::fs::read_dir(&fx_dir)
+            .unwrap_or_else(|e| panic!("reading fixtures dir {}: {e}", fx_dir.display()))
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().map(|x| x == "toml").unwrap_or(false))
+            .collect();
+        entries.sort();
+        assert!(!entries.is_empty(), "no fixtures in {}", fx_dir.display());
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut covered: std::collections::HashSet<u32> = Default::default();
+        for path in entries {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let fx: RawFixture = toml::from_str(&std::fs::read_to_string(&path).unwrap())
+                .unwrap_or_else(|e| panic!("{name}: bad fixture toml: {e}"));
+            covered.insert(fx.rule);
+            if !rs.rules.iter().any(|r| r.id == fx.rule) {
+                failures.push(format!("{name}: rule {} not in rules.toml", fx.rule));
+                continue;
+            }
+            // Each CASE gets a fresh correlator so fixtures can't pollute
+            // each other through shared correlation memory. Lines inside one
+            // case share it (that's what sequences are for); ts advances 1 s
+            // per line, well inside every correlation window.
+            let run_case = |lines: &[String]| -> Vec<AlertCandidate> {
+                let mut corr = Correlator::new();
+                let base = 1_700_000_000_000_i64;
+                let mut out = Vec::new();
+                for (i, line) in lines.iter().enumerate() {
+                    out = rs.evaluate_with(
+                        &mut corr,
+                        "fixture-agent",
+                        line,
+                        base + i as i64 * 1000,
+                    );
+                }
+                out.into_iter().filter(|c| c.rule_id == fx.rule).collect()
+            };
+            for case in &fx.positive {
+                if run_case(std::slice::from_ref(case)).is_empty() {
+                    failures.push(format!(
+                        "{name}: rule {} POSITIVE did not fire: {case:?}",
+                        fx.rule
+                    ));
+                }
+            }
+            for case in &fx.negative {
+                if !run_case(std::slice::from_ref(case)).is_empty() {
+                    failures.push(format!(
+                        "{name}: rule {} NEGATIVE fired: {case:?}",
+                        fx.rule
+                    ));
+                }
+            }
+            for seq in &fx.positive_seq {
+                if run_case(seq).is_empty() {
+                    failures.push(format!(
+                        "{name}: rule {} POSITIVE_SEQ did not fire: {seq:?}",
+                        fx.rule
+                    ));
+                }
+            }
+            for seq in &fx.negative_seq {
+                if !run_case(seq).is_empty() {
+                    failures.push(format!(
+                        "{name}: rule {} NEGATIVE_SEQ fired: {seq:?}",
+                        fx.rule
+                    ));
+                }
+            }
+        }
+        for r in &rs.rules {
+            if !covered.contains(&r.id) {
+                failures.push(format!(
+                    "rule {} ({}) has NO fixture in rules/fixtures/",
+                    r.id, r.description
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "fixture failures ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 }

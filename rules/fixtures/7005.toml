@@ -1,0 +1,11 @@
+# rule 7005 — SUID/SGID binary disappeared (rootcheck)
+rule = 7005
+
+positive = [
+  "rootcheck suid_removed: /usr/bin/expiry disappeared",
+]
+
+negative = [
+  "rootcheck suid_modified: /usr/bin/sudo content hash changed",
+]
+

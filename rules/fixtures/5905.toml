@@ -1,0 +1,14 @@
+# rule 5905 — File created/modified right after a package was installed (correlation)
+rule = 5905
+
+positive_seq = [
+  ["anomaly pkg_added: package installed: evilpkg 1.0-1", "fim created /usr/bin/evil"],
+  ["anomaly pkg_added: package installed: curl 8.5.0-2", "fim modified /etc/curl.conf"],
+]
+
+negative_seq = [
+  ["anomaly pkg_added: package installed: evilpkg 1.0-1", "fim created /home/markus/notes.txt"],
+  ["fim created /usr/bin/evil"],
+  ["fim modified /etc/passwd"],
+]
+

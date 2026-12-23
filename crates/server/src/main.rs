@@ -24,6 +24,7 @@ mod throttle;
 mod tls_listener;
 
 use std::net::SocketAddr;
+use std::io::Write;
 use axum::serve::ListenerExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -668,6 +669,7 @@ async fn run(
         db: Arc::clone(&db),
         db_tx: db_tx.clone(),
         rules: Arc::clone(&rules),
+        correlator: Arc::new(Mutex::new(rules::Correlator::new())),
         scanner: Arc::clone(&scanner),
         anomaly: Arc::clone(&anomaly_engine),
         sca_policies: Arc::clone(&policies),
@@ -1151,8 +1153,14 @@ fn new_key(config: Option<PathBuf>, data_dir: Option<PathBuf>, uses: i64) -> Res
     let conn = db::open(&cfg.data_dir.join("sentinel.db"))?;
     let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     db::insert_enrollment_key(&conn, &key, uses)?;
-    println!("{key}");
-    println!(
+    // The key line is machine-consumed (gate scripts pipe it through
+    // `head -1`); if head exits between the two writes, the hint write
+    // hits EPIPE. Tolerate a closed pipe — a panic here breaks every
+    // pipefail gate script.
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{key}");
+    let _ = writeln!(
+        out,
         "# valid for {} use(s); stored in {}",
         uses,
         cfg.data_dir.join("sentinel.db").display()

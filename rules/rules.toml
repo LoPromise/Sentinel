@@ -351,3 +351,356 @@ dedup_secs = 600
 field = "check"
 kind = "exact"
 value = "pkg_changed"
+# ---------------------------------------------------------------------------
+# M16 content expansion: correlation gate, cron, dpkg/apt, systemd, user
+# management, Docker, auditd, FIM. New decoders (decoders.toml): cron, dpkg,
+# apt_history, systemd, usermgmt, docker, auditd, fim, plus src_ip/src_port
+# on sshd and the journald kernel form.
+# ---------------------------------------------------------------------------
+
+# Correlation gate: the line must match its own conditions AND a prior
+# sshd failure from the SAME src_ip within the window — brute force that
+# actually succeeded.
+[[rule]]
+id = 5716
+level = 12
+group = "authentication_failed"
+description = "SSH login accepted after failures from the same IP (brute force succeeded)"
+decoder = "sshd"
+mitre = ["T1110", "T1078"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)accepted (password|publickey|keyboard-interactive)"
+
+[rule.correlation]
+after_decoder = "sshd"
+window_secs = 600
+after_field = "src_ip"
+after_check_field = "msg"
+after_check_regex = "(?i)failed password|invalid user|connection closed by authenticating user|authentication failure"
+
+# --- cron / anacron ---
+
+[[rule]]
+id = 5801
+level = 3
+group = "cron"
+description = "Cron job ran as root"
+decoder = "cron"
+mitre = ["T1053.003"]
+dedup_secs = 3600
+[[rule.conditions]]
+field = "user"
+kind = "exact"
+value = "root"
+[[rule.conditions]]
+field = "kind"
+kind = "exact"
+value = "CMD"
+
+[[rule]]
+id = 5802
+level = 8
+group = "cron"
+description = "Cron job with a suspicious command line"
+decoder = "cron"
+mitre = ["T1053.003", "T1105"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "cmd"
+kind = "regex"
+value = "(?i)(curl|wget|nc\\b|ncat|base64|/dev/tcp|chmod \\+x|\\|\\s*(ba)?sh|python[23]? -c)"
+
+# --- dpkg / apt ---
+
+[[rule]]
+id = 5901
+level = 5
+group = "packages"
+description = "Package installed (dpkg.log)"
+decoder = "dpkg"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "action"
+kind = "exact"
+value = "install"
+
+[[rule]]
+id = 5902
+level = 7
+group = "packages"
+description = "Package removed or purged (dpkg.log)"
+decoder = "dpkg"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "action"
+kind = "regex"
+value = "remove|purge"
+
+[[rule]]
+id = 5903
+level = 3
+group = "packages"
+description = "Package upgraded (dpkg.log)"
+decoder = "dpkg"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "action"
+kind = "exact"
+value = "upgrade"
+
+[[rule]]
+id = 5904
+level = 4
+group = "packages"
+description = "Package operation via apt (history.log)"
+decoder = "apt_history"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "op"
+kind = "regex"
+value = "Install|Upgrade|Remove|Purge"
+
+# Correlation gate: a file created/modified in a system tree within
+# 300 s after the inventory engine reported a package install — the
+# package-installed-then-immediately-modified pattern.
+[[rule]]
+id = 5905
+level = 8
+group = "packages"
+description = "File created/modified right after a package was installed"
+decoder = "fim"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "action"
+kind = "regex"
+value = "created|modified|added"
+[[rule.conditions]]
+field = "path"
+kind = "regex"
+value = "^/(etc|usr|bin|sbin|lib|opt)/"
+
+[rule.correlation]
+after_decoder = "anomaly"
+window_secs = 300
+after_check_field = "msg"
+after_check_regex = "package installed"
+
+# --- systemd ---
+
+[[rule]]
+id = 6002
+level = 8
+group = "systemd"
+description = "Systemd unit failed"
+decoder = "systemd"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "prog"
+kind = "regex"
+value = "^systemd$"
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)failed with result|failed during unit cleanup|entered failed state"
+
+[[rule]]
+id = 6003
+level = 10
+group = "systemd"
+description = "Process dumped core (systemd-coredump)"
+decoder = "systemd"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "prog"
+kind = "regex"
+value = "^systemd-coredump$"
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)dumped core|sigsegv|sigabrt|sigbus"
+
+# --- user / group management ---
+
+[[rule]]
+id = 6101
+level = 5
+group = "user_management"
+description = "New user or group created"
+decoder = "usermgmt"
+mitre = ["T1136"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "prog"
+kind = "regex"
+value = "^(useradd|groupadd|newusers)$"
+
+[[rule]]
+id = 6102
+level = 8
+group = "user_management"
+description = "User or group modified (usermod/groupmod)"
+decoder = "usermgmt"
+mitre = ["T1098"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "prog"
+kind = "regex"
+value = "^(usermod|groupmod)$"
+
+[[rule]]
+id = 6103
+level = 6
+group = "user_management"
+description = "Password changed for a user (passwd/chpasswd)"
+decoder = "usermgmt"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "prog"
+kind = "regex"
+value = "^(passwd|chpasswd|newusers|vigr|vipw)$"
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)password changed|authentication token"
+
+# --- Docker / containerd ---
+
+[[rule]]
+id = 6201
+level = 5
+group = "docker"
+description = "Docker/containerd error or warning"
+decoder = "docker"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "msg"
+kind = "regex"
+value = "(?i)level=(error|warning|fatal)"
+
+# --- auditd ---
+
+[[rule]]
+id = 6301
+level = 7
+group = "auditd"
+description = "User/group management syscall (auditd SYSCALL record)"
+decoder = "auditd"
+mitre = ["T1136", "T1098"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "type"
+kind = "exact"
+value = "1300"
+[[rule.conditions]]
+field = "rest"
+kind = "regex"
+value = "exe=\"?/usr/sbin/(useradd|groupadd|usermod|groupmod|passwd|chpasswd)"
+
+[[rule]]
+id = 6302
+level = 8
+group = "auditd"
+description = "Auditd configuration changed (rules/watches)"
+decoder = "auditd"
+mitre = ["T1562.008"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "type"
+kind = "regex"
+value = "^(1203|1305)$"
+
+[[rule]]
+id = 6303
+level = 4
+group = "auditd"
+description = "AppArmor/SELinux denial (auditd AVC record)"
+decoder = "auditd"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "type"
+kind = "exact"
+value = "1400"
+[[rule.conditions]]
+field = "rest"
+kind = "regex"
+value = "(?i)denied"
+
+[[rule]]
+id = 6304
+level = 10
+group = "auditd"
+description = "Auditd daemon aborted (crashed or killed — anti-forensics)"
+decoder = "auditd"
+mitre = ["T1562.008"]
+dedup_secs = 300
+[[rule.conditions]]
+field = "type"
+kind = "exact"
+value = "1202"
+
+# --- FIM (synthetic "fim <action> <path>" lines) ---
+
+[[rule]]
+id = 9001
+level = 10
+group = "fim"
+description = "SSH key material changed under a .ssh directory"
+decoder = "fim"
+mitre = ["T1098.004"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "path"
+kind = "regex"
+value = "(^|/)\\.ssh/"
+
+[[rule]]
+id = 9002
+level = 8
+group = "fim"
+description = "Sensitive system file changed"
+decoder = "fim"
+mitre = []
+dedup_secs = 600
+[[rule.conditions]]
+field = "path"
+kind = "regex"
+value = "^/(etc/(passwd|shadow|group|gshadow|sudoers|hosts|hostname|resolv\\.conf|environment|crontab|fstab|os-release|ld\\.so\\.preload|profile|shells)|root/\\.ssh/)"
+
+[[rule]]
+id = 9003
+level = 10
+group = "fim"
+description = "/etc/ssh changed (daemon config or host keys)"
+decoder = "fim"
+mitre = ["T1552.004"]
+dedup_secs = 600
+[[rule.conditions]]
+field = "path"
+kind = "regex"
+value = "^/etc/ssh/"
+
+[[rule]]
+id = 9004
+level = 4
+group = "fim"
+description = "/etc file tree changed"
+decoder = "fim"
+mitre = []
+dedup_secs = 300
+[[rule.conditions]]
+field = "path"
+kind = "regex"
+value = "^/etc/"

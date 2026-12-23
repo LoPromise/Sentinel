@@ -42,6 +42,10 @@ pub struct AgentPort {
     pub db: Arc<Mutex<Connection>>,
     pub db_tx: mpsc::Sender<DbWrite>,
     pub rules: Arc<rules::RuleSet>,
+    /// M16: correlation memory (success-after-failure, pkg-then-modified),
+    /// keyed by agent id — survives reconnects. Locked only for the brief
+    /// detection pass in push_events.
+    pub correlator: Arc<Mutex<rules::Correlator>>,
     /// M3 malware scanner (YARA + IOCs), shared across connections.
     pub scanner: Arc<scanner::YaraScanner>,
     /// M4 anomaly engine (EWMA/z-score + burst/novelty detectors).
@@ -782,21 +786,34 @@ impl AgentPort {
             }
         }
 
-        // --- detection pass on log events (M1: decoders + rules) ---
+        // --- detection pass on log/fim/rootcheck events (M1: decoders +
+        //     rules; M16: FIM events ride along as synthetic
+        //     "fim <action> <path>" lines, and the correlator gives rules
+        //     with a [[rule.correlation]] gate their recent history) ---
         let mut alerts: Vec<AlertIn> = Vec::new();
+        let mut corr = self.correlator.lock().unwrap_or_else(|e| e.into_inner());
         for ev in &events {
-            if ev.kind != "log" && ev.kind != "rootcheck" {
-                continue;
-            }
-            let line = ev
-                .payload
-                .get("line")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let line = match ev.kind.as_str() {
+                "log" | "rootcheck" => ev
+                    .payload
+                    .get("line")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                "fim" => {
+                    let action = ev.payload.get("action").and_then(Value::as_str).unwrap_or("");
+                    let path = ev.payload.get("path").and_then(Value::as_str).unwrap_or("");
+                    if action.is_empty() || path.is_empty() {
+                        continue;
+                    }
+                    format!("fim {action} {path}")
+                }
+                _ => continue,
+            };
             if line.is_empty() {
                 continue;
             }
-            for cand in self.rules.evaluate(&agent_id, line) {
+            for cand in self.rules.evaluate_with(&mut corr, &agent_id, &line, ev.ts_ms as i64) {
                 alerts.push(candidate_to_alert(&agent_id, cand, ev.ts_ms));
             }
         }
@@ -804,10 +821,11 @@ impl AgentPort {
         // so severity, MITRE, group and dedup stay in rules.toml.
         for f in &findings {
             let line = format!("anomaly {}: {}", f.check, f.msg);
-            for cand in self.rules.evaluate(&agent_id, &line) {
+            for cand in self.rules.evaluate_with(&mut corr, &agent_id, &line, f.ts_ms as i64) {
                 alerts.push(candidate_to_alert(&agent_id, cand, f.ts_ms));
             }
         }
+        drop(corr);
 
         let rows = events
             .into_iter()

@@ -1,0 +1,11 @@
+# rule 8005 — File-change burst (anomaly)
+rule = 8005
+
+positive = [
+  "anomaly fim_burst: 120 file changes in 60s (threshold 50)",
+]
+
+negative = [
+  "anomaly mass_rename: 340 renames in 60s (threshold 20)",
+]
+

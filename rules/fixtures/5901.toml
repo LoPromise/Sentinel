@@ -1,0 +1,12 @@
+# rule 5901 — Package installed (dpkg.log)
+rule = 5901
+
+positive = [
+  "2026-12-22 15:30:01 install curl:amd64 <none> 8.5.0-2",
+]
+
+negative = [
+  "2026-12-22 15:30:01 remove curl:amd64 8.5.0-2 <none>",
+  "2026-12-22 15:30:01 status hold curl:amd64",
+]
+

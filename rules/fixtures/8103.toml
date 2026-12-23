@@ -1,0 +1,11 @@
+# rule 8103 — Unseen process binary (anomaly)
+rule = 8103
+
+positive = [
+  "anomaly process_novelty: new binary /usr/local/bin/ncat seen (pid 4242)",
+]
+
+negative = [
+  "anomaly proc_suspicious_path: process /tmp/.x/miner running from suspicious path",
+]
+

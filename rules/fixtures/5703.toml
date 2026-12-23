@@ -1,0 +1,14 @@
+# rule 5703 — sudo authentication/command failure
+rule = 5703
+
+positive = [
+  "Dec  4 12:00:00 box sudo[4242]: pam_unix(sudo:auth): authentication failure; logname= uid=1000 euid=1000 tty=pts0 ruser=markus rhost= user=root",
+  "Dec  4 12:00:00 box sudo: markus : 3 incorrect password attempts ; TTY=pts0 ; PWD=*** ; USER=root ; COMMAND=/usr/bin/id",
+  "Dec  4 12:00:00 box sudo[1]: markus : a user NOT in sudoers ; TTY=pts0 ; PWD=*** ; USER=root ; COMMAND=/bin/su",
+]
+
+negative = [
+  "Dec  4 12:00:00 box sudo[4242]: markus : TTY=pts0 ; PWD=*** ; USER=root ; COMMAND=/usr/bin/id",
+  "Dec  4 12:00:00 box sudo[4242]: pam_unix(sudo:session): session opened for user root(uid=0) by markus(uid=1000)",
+]
+

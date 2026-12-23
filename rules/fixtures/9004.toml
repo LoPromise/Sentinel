@@ -1,0 +1,13 @@
+# rule 9004 — /etc file tree changed (FIM)
+rule = 9004
+
+positive = [
+  "fim modified /etc/hosts",
+  "fim created /etc/systemd/system/evil.service",
+]
+
+negative = [
+  "fim modified /var/log/wtmp",
+  "fim modified /home/markus/.bashrc",
+]
+

@@ -1,0 +1,14 @@
+# rule 5716 — SSH login accepted after failures from the same IP (correlation)
+rule = 5716
+
+positive_seq = [
+  ["Dec  4 12:00:00 box sshd[100]: Failed password for root from 10.0.0.5 port 5555 ssh2", "Dec  4 12:00:10 box sshd[100]: Accepted password for root from 10.0.0.5 port 5556 ssh2"],
+  ["Dec  4 12:00:00 box sshd[100]: Invalid user admin from 10.0.0.5 port 5556", "Dec  4 12:00:05 box sshd[100]: Connection closed by authenticating user admin 10.0.0.5 port 5556 [preauth]", "Dec  4 12:00:20 box sshd-session[200]: Accepted publickey for admin from 10.0.0.5 port 5557 ssh2: ED25519 SHA256:x"],
+]
+
+negative_seq = [
+  ["Dec  4 12:00:00 box sshd[100]: Accepted password for markus from 192.168.1.10 port 52222 ssh2"],
+  ["Dec  4 12:00:00 box sshd[100]: Failed password for root from 10.0.0.5 port 5555 ssh2", "Dec  4 12:00:10 box sshd[100]: Accepted password for markus from 192.168.1.10 port 52222 ssh2"],
+  ["Dec  4 12:00:00 box sshd[100]: Accepted password for markus from 10.0.0.5 port 52222 ssh2", "Dec  4 12:00:10 box sshd[100]: Accepted password for root from 10.0.0.5 port 5556 ssh2"],
+]
+

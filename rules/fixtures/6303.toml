@@ -1,0 +1,12 @@
+# rule 6303 — AppArmor/SELinux denial (auditd AVC record)
+rule = 6303
+
+positive = [
+  'type=1400 msg=audit(1797.123:53): avc:  denied  { read } for  pid=1234 comm="miner" name="/etc/shadow" dev="sda1" ino=12 scontext=unconfined_u:system_r:miner_t:s0 tcontext=unconfined_u:object_r:etc_shadow_t:s0 tclass=file permissive=0',
+]
+
+negative = [
+  'type=1400 msg=audit(1797.123:54): avc:  granted { read } for  pid=1234 comm="ls" name="/etc/shadow" dev="sda1" ino=12 tclass=file permissive=1',
+  'type=1300 msg=audit(1797.123:55): arch=c000003e syscall=59 success=yes exit=0 a0=ffff a1=ffff a2=ffff a3=ffff items=2 ppid=1234 pid=1235 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm="ls" exe="/usr/bin/ls" key="usermgmt"',
+]
+

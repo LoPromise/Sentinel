@@ -1,0 +1,11 @@
+# rule 8104 — Process from suspicious path (anomaly)
+rule = 8104
+
+positive = [
+  "anomaly proc_suspicious_path: process /tmp/.x/miner running from suspicious path",
+]
+
+negative = [
+  "anomaly process_novelty: new binary /usr/local/bin/ncat seen (pid 4242)",
+]
+

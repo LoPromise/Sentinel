@@ -1,0 +1,11 @@
+# rule 7002 — Listening socket owned by deleted binary (rootcheck)
+rule = 7002
+
+positive = [
+  "rootcheck suspicious_port: listening socket on port 31337 owned by deleted exe",
+]
+
+negative = [
+  "rootcheck hidden_proc: listening socket on port 4444 with no owning /proc entry",
+]
+

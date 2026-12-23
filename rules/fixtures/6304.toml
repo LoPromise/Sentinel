@@ -1,0 +1,12 @@
+# rule 6304 — Auditd daemon aborted (crashed or killed)
+rule = 6304
+
+positive = [
+  "type=1202 msg=audit(1797.123:56): pid=4242 uid=0 audit_version=3 loginuid=4294967295 sessionid=1",
+]
+
+negative = [
+  "type=1200 msg=audit(1797.123:57): pid=1234 uid=0 audit_version=3 loginuid=0 sessionid=1",
+  "type=1201 msg=audit(1797.123:58): pid=1234 uid=0 audit_version=3 loginuid=0 sessionid=1",
+]
+

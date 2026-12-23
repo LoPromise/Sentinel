@@ -1,0 +1,13 @@
+# rule 6002 — Systemd unit failed
+rule = 6002
+
+positive = [
+  "Dec  4 12:00:00 box systemd[1]: nginx.service: Failed with result 'exit-code'.",
+  "Dec  4 12:00:00 box systemd[1]: Job backup.service/start failed with result 'dependency'.",
+]
+
+negative = [
+  "Dec  4 12:00:00 box systemd[1]: nginx.service: Starting nginx.",
+  "Dec  4 12:00:00 box systemd-coredump[4242]: Process 1234 (foo) of user 0 dumped core.",
+]
+

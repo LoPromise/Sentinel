@@ -1,0 +1,11 @@
+# rule 7003 — New SUID/SGID binary (rootcheck baseline drift)
+rule = 7003
+
+positive = [
+  "rootcheck suid_added: new SUID binary /tmp/.x/suid (0:0 mode 4755)",
+]
+
+negative = [
+  "rootcheck suid_removed: /usr/bin/expiry disappeared",
+]
+

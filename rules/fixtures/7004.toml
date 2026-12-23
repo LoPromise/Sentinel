@@ -1,0 +1,11 @@
+# rule 7004 — SUID/SGID binary modified (rootcheck)
+rule = 7004
+
+positive = [
+  "rootcheck suid_modified: /usr/bin/sudo content hash changed",
+]
+
+negative = [
+  "rootcheck suid_added: new SUID binary /tmp/.x/suid (0:0 mode 4755)",
+]
+

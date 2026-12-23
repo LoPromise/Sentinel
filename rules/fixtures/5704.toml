@@ -1,0 +1,12 @@
+# rule 5704 — PAM authentication failure
+rule = 5704
+
+positive = [
+  "Dec  4 12:00:00 box login[123]: pam_unix(login:auth): authentication failure; logname= LOGIN uid=0 euid=0 tty=LOGIN ruser= rhost=",
+]
+
+negative = [
+  "Dec  4 12:00:00 box login[123]: pam_unix(login:session): session opened for user root by LOGIN(uid=0)",
+  "Dec  4 12:00:00 box sshd[100]: Accepted publickey for markus from 10.0.0.5 port 5555 ssh2",
+]
+

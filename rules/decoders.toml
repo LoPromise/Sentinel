@@ -2,13 +2,29 @@
 # First matching decoder wins, so put more specific patterns first.
 #
 # Fields are extracted with named regex groups ( (?P<name>...) ).
+#
+# Line shapes come from two sources (M7): file tailers (classic syslog
+# "Dec  4 12:00:00 host prog[pid]: msg") and the journald follower,
+# which rebuilds entries as "identifier[pid]: message".
 
 # SSH daemon lines: "sshd[1234]: Failed password for ..." — Debian 13+
 # splits the daemon into "sshd-session[...]" (pre-auth/session processes),
-# so both identifiers must decode.
+# so both identifiers must decode. M16: "from IP port N [ssh2]" moves out
+# of msg into src_ip/src_port so correlation rules can require the same
+# source on failure and success.
 [[decoder]]
 name = "sshd"
-regex = 'sshd(-session)?\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
+regex = 'sshd(-session)?\[(?P<pid>\d+)\]:\s*(?P<msg>.*?)(?:\s+from\s+(?P<src_ip>\S+?)(?:\s+port\s+(?P<src_port>\d+))?)?(?:\s+ssh2(?::\s*\S+\s+\S+)?)?\s*$'
+
+# su lines: "su: authentication failure" / "su[123]: FAILED SU (to root)".
+# Unanchored like sudo: file-tailed lines carry the syslog timestamp
+# prefix ("Dec  4 ... box su[4242]: ...") and must decode as su too.
+# MUST precede the sudo decoder: an su line can carry "pam_unix(sudo:
+# auth)" inside, and the sudo regex would otherwise grab "sudo:" from it.
+# ("sudo:" itself never matches su — the 'd' breaks the prefix.)
+[[decoder]]
+name = "su"
+regex = 'su(\[\d+\])?:\s*(?P<msg>.*)$'
 
 # sudo lines: journald "sudo[123]: pam_unix(sudo:auth): ..." and classic
 # "sudo: pam_unix(sudo:auth): authentication failure ..."
@@ -16,25 +32,36 @@ regex = 'sshd(-session)?\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
 name = "sudo"
 regex = 'sudo(\[\d+\])?:\s*(?P<msg>.*)$'
 
-# su lines: "su: authentication failure" / "su[123]: FAILED SU (to root)"
+# M16: user/group management daemons — "useradd[123]: new group: name=t,
+# GID=1001", "passwd[123]: pam_unix(passwd:chauthtok): password changed
+# for root". Must precede the pam decoder: passwd/chpasswd lines carry a
+# pam_unix(...) inside and would otherwise decode as pam first.
 [[decoder]]
-name = "su"
-regex = '^su(\[\d+\])?:\s*(?P<msg>.*)$'
+name = "usermgmt"
+regex = '(?P<prog>useradd|groupadd|usermod|groupmod|passwd|chpasswd|newusers|vigr|vipw)\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
 
 # PAM generic: "pam_unix(sudo:auth): authentication failure; ..."
 [[decoder]]
 name = "pam"
 regex = 'pam_unix\((?P<service>[\w.-]+):(?P<op>\w+)\):\s*(?P<msg>.*)$'
 
-# Classic syslog: "Dec  4 12:00:00 host program[pid]: message"
+# M16: auditd records — both shapes: journald "kernel[1]: audit: type=
+# 1300 msg=audit(1797...:45): arch=..." and tailed /var/log/audit/
+# audit.log "type=1300 msg=audit(...): ...". Must precede the kernel
+# decoder. Types (linux/audit.h): SYSCALL 1300, CONFIG_CHANGE 1305,
+# DAEMON_START/END/ABORT/CONFIG 1200-1203, AVC 1400, PROMISC 1700.
 [[decoder]]
-name = "syslog"
-regex = '^(?P<ts>\w{3}\s+\d{1,2}\s[\d:]{8})\s+(?P<host>\S+)\s+(?P<program>[\w./-]+)(?:\[(?P<pid>\d+)\])?:\s*(?P<msg>.*)$'
+name = "auditd"
+regex = '(?:^|audit:\s*)type=(?P<type>\d+)\s+msg=audit\((?P<audit_id>[^)]+)\):\s*(?P<rest>.*)$'
 
-# Kernel ring buffer: "[   12.345678] message"
+# Kernel ring buffer: "[   12.345678] message" (file tailers — anchored,
+# the bracket is always first) and the journald/file form
+# "kernel[123]: message" (M16 — unanchored, so file-tailed
+# "Dec  4 ... box kernel[1]: Out of memory" decodes as kernel too; the
+# OOM rules need this).
 [[decoder]]
 name = "kernel"
-regex = '^\[\s*(?P<ts>[\d.]+)\]\s+(?P<msg>.*)$'
+regex = '(?:^\[\s*(?P<ts>[\d.]+)\]\s+|kernel(?:\[(?P<pid>\d+)\])?:\s+)(?P<msg>.*)$'
 
 # Rootcheck-lite findings (M3): the agent emits "rootcheck <check>: <msg>"
 # lines (payload.line of kind "rootcheck" events).
@@ -48,3 +75,49 @@ regex = '^rootcheck\s+(?P<check>\w+):\s*(?P<msg>.*)$'
 [[decoder]]
 name = "anomaly"
 regex = '^anomaly\s+(?P<check>\w+):\s*(?P<msg>.*)$'
+
+# M16: cron/anacron — "CRON[123]: (root) CMD ( apt-get update )",
+# "CRON[123]: (markus) MAIL (...)". anacron jobs ride the same shape.
+# Session lines ("CRON[1]: pam_unix(cron:session): ...") do NOT match
+# here and fall through to pam.
+[[decoder]]
+name = "cron"
+regex = 'CRON\[(?P<pid>\d+)\]:\s*\((?P<user>[^)]*)\)\s+(?P<kind>CMD|MAIL)\s*\((?P<cmd>.*)\)\s*$'
+
+# M16: dpkg.log — "2026-12-22 15:30:01 install curl:amd64 <none> 8.5.0-2".
+# Only action lines match; "status ..." lines fall through.
+[[decoder]]
+name = "dpkg"
+regex = '^(?P<ts>\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})\s+(?P<action>install|remove|purge|upgrade|configure)\s+(?P<pkg>[^:]+):(?P<arch>\S+)\s+(?P<old>\S+)\s+(?P<new>\S+)\s*$'
+
+# M16: apt history.log — "Install: curl:amd64 (8.5.0-2, auto), wget:...".
+[[decoder]]
+name = "apt_history"
+regex = '^(?P<op>Install|Upgrade|Remove|Purge):\s+(?P<pkgs>.+?)\s*$'
+
+# M16: systemd + its satellites — "systemd[1]: foo.service: Failed with
+# result 'exit-code'." and "systemd-coredump[123]: ... dumped core.".
+# The prog group distinguishes systemd from systemd-coredump/-udevd/...
+[[decoder]]
+name = "systemd"
+regex = '(?P<prog>systemd(?:-[\w-]+)?)\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
+
+# M16: Docker/containerd — journald "dockerd[123]: time=... level=warning
+# msg=..." / "containerd[123]: ...".
+[[decoder]]
+name = "docker"
+regex = '(?P<prog>dockerd|containerd|docker)\[(?P<pid>\d+)\]:\s*(?P<msg>.*)$'
+
+# M16: FIM events — the server's detection pass synthesizes
+# "fim <action> <path>" lines from kind-"fim" events (payload
+# {path, action}); actions: created/modified/deleted/renamed (inotify)
+# and added/modified/removed (periodic scan).
+[[decoder]]
+name = "fim"
+regex = '^fim\s+(?P<action>\w+)\s+(?P<path>.+)$'
+
+# Classic syslog: "Dec  4 12:00:00 host program[pid]: message" — the
+# generic fallback, kept last so every specific decoder wins first.
+[[decoder]]
+name = "syslog"
+regex = '^(?P<ts>\w{3}\s+\d{1,2}\s[\d:]{8})\s+(?P<host>\S+)\s+(?P<program>[\w./-]+)(?:\[(?P<pid>\d+)\])?:\s*(?P<msg>.*)$'

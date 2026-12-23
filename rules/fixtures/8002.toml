@@ -1,0 +1,11 @@
+# rule 8002 — Failed-login burst (anomaly)
+rule = 8002
+
+positive = [
+  "anomaly auth_burst: 42 failed logins in 60s from 10.0.0.5",
+]
+
+negative = [
+  "anomaly rate_anomaly: log event rate 250/s vs learned baseline 5/s (z=4.2)",
+]
+

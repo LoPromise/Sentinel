@@ -1,0 +1,11 @@
+# rule 8102 — New listening socket (anomaly)
+rule = 8102
+
+positive = [
+  "anomaly new_listening_port: listening socket on 0.0.0.0:4444 (pid 1337, prog miner)",
+]
+
+negative = [
+  "anomaly kernel_changed: 6.12.0-amd64 -> 6.12.5-amd64",
+]
+

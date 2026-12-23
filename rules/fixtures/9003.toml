@@ -1,0 +1,13 @@
+# rule 9003 — /etc/ssh changed (FIM)
+rule = 9003
+
+positive = [
+  "fim modified /etc/ssh/sshd_config",
+  "fim created /etc/ssh/ssh_host_ed25519_key",
+]
+
+negative = [
+  "fim modified /etc/passwd",
+  "fim modified /root/.ssh/authorized_keys",
+]
+

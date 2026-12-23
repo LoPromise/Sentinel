@@ -1,0 +1,13 @@
+# rule 6201 — Docker/containerd error or warning
+rule = 6201
+
+positive = [
+  'Dec  4 12:00:00 box dockerd[1234]: time="2026-12-22T15:30:00.123Z" level=warning msg="Driver failed to reload"',
+  'Dec  4 12:00:00 box containerd[1235]: time="2026-12-22T15:31:00.000Z" level=error msg="shim disconnected"',
+]
+
+negative = [
+  'Dec  4 12:00:00 box dockerd[1234]: time="2026-12-22T15:30:00.123Z" level=info msg="Starting up"',
+  'Dec  4 12:00:00 box dockerd[1234]: time="2026-12-22T15:30:00.000Z" level=debug msg="Connected to containerd"',
+]
+

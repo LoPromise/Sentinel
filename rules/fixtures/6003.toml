@@ -1,0 +1,12 @@
+# rule 6003 — Process dumped core (systemd-coredump)
+rule = 6003
+
+positive = [
+  "Dec  4 12:00:00 box systemd-coredump[4242]: Process 1234 (foo) of user 0 dumped core.",
+]
+
+negative = [
+  "Dec  4 12:00:00 box systemd[1]: nginx.service: Failed with result 'exit-code'.",
+  "Dec  4 12:00:00 box systemd[1]: Started Daily apt download activities.",
+]
+

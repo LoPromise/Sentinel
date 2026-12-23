@@ -1,0 +1,11 @@
+# rule 8003 — New username observed authenticating (anomaly)
+rule = 8003
+
+positive = [
+  "anomaly new_login_user: user 'deploy' authenticated for the first time",
+]
+
+negative = [
+  "anomaly unusual_login_hour: user markus logged in at 03:47 (usual: 08-22)",
+]
+

@@ -1,0 +1,11 @@
+# rule 8006 — Mass file renames (anomaly)
+rule = 8006
+
+positive = [
+  "anomaly mass_rename: 340 renames in 60s (threshold 20)",
+]
+
+negative = [
+  "anomaly fim_burst: 120 file changes in 60s (threshold 50)",
+]
+

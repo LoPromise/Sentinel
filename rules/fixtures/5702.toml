@@ -1,0 +1,13 @@
+# rule 5702 — su authentication failure
+rule = 5702
+
+positive = [
+  "Dec  4 12:00:00 box su[4242]: FAILED SU (to root) attacker on pts/0",
+  "Dec  4 12:00:00 box su[4242]: pam_unix(sudo:auth): authentication failure; logname= uid=1000 euid=1000 tty=pts0 ruser=attacker rhost= user=root",
+]
+
+negative = [
+  "Dec  4 12:00:00 box su[4242]: (to root) markus on pts/0",
+  "Dec  4 12:00:00 box CRON[1234]: (root) CMD ( test -x /usr/bin/su )",
+]
+

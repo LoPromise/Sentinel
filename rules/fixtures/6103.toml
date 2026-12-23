@@ -1,0 +1,13 @@
+# rule 6103 — Password changed for a user (passwd/chpasswd)
+rule = 6103
+
+positive = [
+  "Dec  4 12:00:00 box passwd[4242]: pam_unix(passwd:chauthtok): password changed for backdoor",
+  "Dec  4 12:00:00 box chpasswd[4242]: pam_unix(chpasswd:chauthtok): password changed for root",
+]
+
+negative = [
+  "Dec  4 12:00:00 box useradd[4242]: new user: name=backdoor, UID=1001, GID=1001, home=/home/backdoor, shell=/bin/bash",
+  "Dec  4 12:00:00 box sshd[100]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=10.0.0.5 user=root",
+]
+

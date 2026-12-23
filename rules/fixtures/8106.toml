@@ -1,0 +1,11 @@
+# rule 8106 — Package removed (anomaly drift)
+rule = 8106
+
+positive = [
+  "anomaly pkg_removed: package removed: telnet 0.17",
+]
+
+negative = [
+  "anomaly pkg_added: package installed: curl 8.5.0-2",
+]
+

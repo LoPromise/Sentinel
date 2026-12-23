@@ -1,0 +1,14 @@
+# rule 9002 — Sensitive system file changed (FIM)
+rule = 9002
+
+positive = [
+  "fim modified /etc/passwd",
+  "fim modified /etc/ld.so.preload",
+  "fim modified /etc/sudoers.d/evil",
+]
+
+negative = [
+  "fim modified /etc/localtime",
+  "fim modified /var/log/wtmp",
+]
+

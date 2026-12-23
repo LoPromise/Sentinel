@@ -1,0 +1,14 @@
+# rule 9001 — SSH key material changed under .ssh (FIM)
+rule = 9001
+
+positive = [
+  "fim modified /root/.ssh/authorized_keys",
+  "fim created /home/markus/.ssh/id_ed25519",
+]
+
+negative = [
+  "fim modified /var/log/auth.log",
+  "fim modified /etc/ssh/sshd_config",
+  "fim modified /etc/passwd",
+]
+

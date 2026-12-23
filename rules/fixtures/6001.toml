@@ -1,0 +1,13 @@
+# rule 6001 — Kernel OOM killer activity
+rule = 6001
+
+positive = [
+  "Dec  4 12:00:00 box kernel[1]: Out of memory: Killed process 1234 (java) total-vm:8000000kB, anon-rss:4000000kB",
+  "[   12.345678] oom-killer: gfp_mask=0x140dca, order=0, oom_score_adj=0",
+]
+
+negative = [
+  "Dec  4 12:00:00 box kernel[1]: eth0: Link is Up - 1Gbps/Full - flow control rx/tx",
+  "[   12.345678] random: crng init done",
+]
+

@@ -1,0 +1,11 @@
+# rule 7006 — World-writable cron/systemd path (rootcheck)
+rule = 7006
+
+positive = [
+  "rootcheck world_writable: world-writable directory /etc/cron.d (0777)",
+]
+
+negative = [
+  "rootcheck hidden_proc: listening socket on port 4444 with no owning /proc entry",
+]
+

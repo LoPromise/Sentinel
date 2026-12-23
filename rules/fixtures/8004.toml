@@ -1,0 +1,11 @@
+# rule 8004 — Login outside usual hours (anomaly)
+rule = 8004
+
+positive = [
+  "anomaly unusual_login_hour: user markus logged in at 03:47 (usual: 08-22)",
+]
+
+negative = [
+  "anomaly new_login_user: user 'deploy' authenticated for the first time",
+]
+

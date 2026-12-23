@@ -1,0 +1,11 @@
+# rule 8001 — Event-rate spike (anomaly)
+rule = 8001
+
+positive = [
+  "anomaly rate_anomaly: log event rate 250/s vs learned baseline 5/s (z=4.2)",
+]
+
+negative = [
+  "anomaly auth_burst: 42 failed logins in 60s",
+]
+

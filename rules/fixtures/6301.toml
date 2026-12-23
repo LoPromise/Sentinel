@@ -1,0 +1,13 @@
+# rule 6301 — User/group management syscall (auditd SYSCALL record)
+rule = 6301
+
+positive = [
+  'type=1300 msg=audit(1797.123:45): arch=c000003e syscall=59 success=yes exit=0 a0=ffff a1=ffff a2=ffff a3=ffff items=2 ppid=1234 pid=1235 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm="useradd" exe="/usr/sbin/useradd" key="usermgmt"',
+  'type=1300 msg=audit(1797.123:46): arch=c000003e syscall=59 success=yes exit=0 a0=ffff a1=ffff a2=ffff a3=ffff items=2 ppid=1234 pid=1235 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm="groupmod" exe="/usr/sbin/groupmod" key="usermgmt"',
+]
+
+negative = [
+  'type=1300 msg=audit(1797.123:47): arch=c000003e syscall=59 success=yes exit=0 a0=ffff a1=ffff a2=ffff a3=ffff items=2 ppid=1234 pid=1235 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=pts0 ses=1 comm="ls" exe="/usr/bin/ls" key="usermgmt"',
+  "type=1200 msg=audit(1797.123:48): pid=1234 uid=0 audit_version=3 loginuid=0 sessionid=1",
+]
+

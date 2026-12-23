@@ -1,0 +1,13 @@
+# rule 4101 — SSH login accepted
+rule = 4101
+
+positive = [
+  "Dec  4 12:00:00 box sshd[100]: Accepted publickey for markus from 192.168.1.10 port 52222 ssh2: ED25519 SHA256:abc123",
+  "Dec  4 12:00:00 box sshd-session[201]: Accepted password for heinrich from 192.168.1.11 port 52223 ssh2",
+]
+
+negative = [
+  "Dec  4 12:00:00 box sshd[100]: Failed password for root from 1.2.3.4 port 5555 ssh2",
+  "Dec  4 12:00:00 box sshd[100]: Connection closed by authenticating user root 1.2.3.4 port 5555 [preauth]",
+]
+

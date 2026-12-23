@@ -1,0 +1,13 @@
+# rule 6101 — New user or group created
+rule = 6101
+
+positive = [
+  "Dec  4 12:00:00 box useradd[4242]: new user: name=backdoor, UID=1001, GID=1001, home=/home/backdoor, shell=/bin/bash",
+  "Dec  4 12:00:00 box groupadd[4243]: new group: name=staff, GID=1002",
+]
+
+negative = [
+  'Dec  4 12:00:00 box usermod[4242]: change user "backdoor" from "false" to "true"',
+  "Dec  4 12:00:00 box passwd[4242]: pam_unix(passwd:chauthtok): password changed for backdoor",
+]
+
