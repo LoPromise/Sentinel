@@ -29,6 +29,10 @@ pub struct AgentConfig {
     /// Full FIM rescan interval in seconds (0 = off). When on, blake3 hashes
     /// are diffed against a local snapshot to report added/changed/removed.
     pub fim_scan_secs: u64,
+    /// M17: path prefixes FIM ignores (directory-prefix semantics), e.g.
+    /// "/etc/pve" on PVE nodes — the cluster filesystem churns constantly.
+    #[serde(default)]
+    pub fim_excludes: Vec<String>,
     /// rootcheck-lite (M3): interval between local heuristics passes
     /// (hidden procs, suspicious listeners, SUID drift, world-writable
     /// cron/systemd). First pass runs one interval after start; 0 = off.
@@ -109,6 +113,7 @@ impl Default for AgentConfig {
             log_poll_ms: 1000,
             fim_dirs: Vec::new(),
             fim_scan_secs: 0,
+            fim_excludes: Vec::new(),
             rootcheck_interval_secs: 3600,
             rootcheck_suid_dirs: Vec::new(),
             rootcheck_writable_paths: Vec::new(),

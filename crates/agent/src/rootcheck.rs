@@ -6,7 +6,7 @@
 //!   /proc entry (root-only; skipped when not root rather than risking
 //!   false positives on unreadable fds);
 //! * suspicious listeners: LISTEN sockets whose binary is deleted or
-//!   lives in /tmp, /dev/shm, /var/tmp, /home;
+//!   lives in /tmp, /dev/shm, /var/tmp;
 //! * SUID/SGID baseline drift: additions, modifications (re-hashed only
 //!   when size/mtime change, to defeat touch) and removals, persisted in
 //!   a state file next to the client cert;
@@ -17,7 +17,7 @@
 //! decoder and the 7xxx rules turn them into alerts. Checks run every
 //! `rootcheck_interval_secs` (first run after one interval, so short test
 //! sessions with the default 3600 s never trigger a scan).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -45,7 +45,7 @@ const DEFAULT_WRITABLE_PATHS: &[&str] = &[
     "/lib/systemd/system",
 ];
 /// Binary locations that should never own a listening socket.
-const BAD_EXE_PREFIXES: &[&str] = &["/tmp/", "/dev/shm/", "/var/tmp/", "/home/"];
+const BAD_EXE_PREFIXES: &[&str] = &["/tmp/", "/dev/shm/", "/var/tmp/"];
 
 /// Per-session rootcheck loop. Cancelled when the session JoinSet shuts
 /// down; also exits when the event channel is closed.
@@ -428,16 +428,36 @@ fn hash_file(path: &Path) -> Option<String> {
 
 fn world_writable_findings(agent_id: &str, paths: &[PathBuf]) -> Vec<Event> {
     let mut out = Vec::new();
+    // merged-usr distros alias /lib/... to /usr/lib/... — canonicalize so the
+    // same real directory is not scanned (and alerted on) twice.
+    let mut seen_real: HashSet<PathBuf> = HashSet::new();
     for p in paths {
-        let Ok(md) = std::fs::symlink_metadata(p) else {
+        // stat (follow): a symlinked scan root is judged by its target's mode,
+        // not the link's (a link's own lstat mode is always 0777).
+        let Ok(md) = std::fs::metadata(p) else {
             continue;
         };
+        let Ok(real) = p.canonicalize() else {
+            continue;
+        };
+        if !seen_real.insert(real) {
+            continue;
+        }
         check_writable(agent_id, p, &md, &mut out);
         if md.is_dir() {
             let Ok(rd) = std::fs::read_dir(p) else {
                 continue;
             };
             for e in rd.flatten() {
+                // DirEntry::metadata() is lstat: a symlink's own mode is
+                // always 0777, so links are not findings — their targets are
+                // checked when the target's own directory is scanned.
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let Ok(md) = e.metadata() else {
                     continue;
                 };
@@ -588,5 +608,48 @@ mod tests {
             .unwrap()
             .contains("cronfile"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn world_writable_skips_symlinks() {
+        // lstat of a symlink is always 0777 — links must not count as
+        // world-writable findings (their targets are checked in place).
+        let dir = std::env::temp_dir().join(format!("sentinel-rc-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target"), b"t").unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), dir.join("link")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let f = dir.join("cronfile");
+        std::fs::write(&f, b"* * * * * x").unwrap();
+        let mut p = std::fs::metadata(&f).unwrap().permissions();
+        p.set_mode(0o666);
+        std::fs::set_permissions(&f, p).unwrap();
+
+        let findings = world_writable_findings("a1", &[dir.clone()]);
+        assert_eq!(findings.len(), 1, "only the real file, not the link");
+        assert!(findings[0].payload["msg"]
+            .as_str()
+            .unwrap()
+            .contains("cronfile"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn world_writable_dedups_alias_dirs() {
+        // /lib/systemd/system and /usr/lib/systemd/system are the same
+        // directory on merged-usr distros — each real dir is scanned once.
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("sentinel-rc-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("alias")).unwrap();
+        let mut p = std::fs::metadata(base.join("real")).unwrap().permissions();
+        p.set_mode(0o777);
+        std::fs::set_permissions(base.join("real"), p).unwrap();
+
+        let findings = world_writable_findings("a1", &[base.join("real"), base.join("alias")]);
+        assert_eq!(findings.len(), 1, "alias path must be skipped");
+        std::fs::remove_dir_all(&base).ok();
     }
 }

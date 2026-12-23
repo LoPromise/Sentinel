@@ -321,6 +321,7 @@ async fn session(
         if let Err(e) = crate::fim::spawn_fim(
             cfg.agent_id.clone(),
             cfg.fim_dirs.clone(),
+            cfg.fim_excludes.clone(),
             cfg.fim_scan_secs,
             fim_tx,
             scan_tx,

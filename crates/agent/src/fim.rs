@@ -25,6 +25,7 @@ const STATE_FILE: &str = "fim-state.json";
 pub fn spawn_fim(
     agent_id: String,
     dirs: Vec<String>,
+    excludes: Vec<String>,
     scan_secs: u64,
     tx: mpsc::Sender<Event>,
     scan_tx: mpsc::Sender<String>,
@@ -47,6 +48,8 @@ pub fn spawn_fim(
     let id2 = agent_id.clone();
     // M3: clone for the watcher thread's scan-upload handoff
     let scan_tx2 = scan_tx.clone();
+    // M17: clone for the watcher thread's exclude filter
+    let excl_w = excludes.clone();
 
     // bridge std watcher thread -> tokio channel; the watcher object is moved
     // in here and kept alive for the lifetime of the thread.
@@ -64,6 +67,10 @@ pub fn spawn_fim(
             };
             for path in &ev.paths {
                 let key = path.to_string_lossy().to_string();
+                // M17: skip excluded prefixes (e.g. /etc/pve on PVE nodes)
+                if path_excluded(&key, &excl_w) {
+                    continue;
+                }
                 // debounce bursts (editors, log rotation, tar extracts)
                 let now = Instant::now();
                 if let Some(t) = seen.get(&key) {
@@ -97,6 +104,7 @@ pub fn spawn_fim(
     // --- optional periodic hash scan --------------------------------------
     if scan_secs > 0 {
         let dirs2 = dirs.clone();
+        let excl2 = excludes.clone();
         tokio::spawn(async move {
             let mut baseline: Option<HashMap<String, String>> = None;
             let mut interval = tokio::time::interval(Duration::from_secs(scan_secs));
@@ -104,7 +112,8 @@ pub fn spawn_fim(
             loop {
                 interval.tick().await;
                 let dirs3 = dirs2.clone();
-                let scan = tokio::task::spawn_blocking(move || scan_dirs(&dirs3)).await;
+                let excl3 = excl2.clone();
+                let scan = tokio::task::spawn_blocking(move || scan_dirs(&dirs3, &excl3)).await;
                 let current = match scan {
                     Ok(Ok(map)) => map,
                     Ok(Err(e)) => {
@@ -175,8 +184,8 @@ fn emit(tx: &mpsc::Sender<Event>, agent_id: &str, path: &str, action: &str, hash
     }
 }
 
-/// Walk directories and blake3-hash every file.
-fn scan_dirs(dirs: &[String]) -> Result<HashMap<String, String>> {
+/// Walk directories and blake3-hash every file, skipping excluded prefixes.
+fn scan_dirs(dirs: &[String], excludes: &[String]) -> Result<HashMap<String, String>> {
     let mut out = HashMap::new();
     for dir in dirs {
         let mut stack = vec![std::path::PathBuf::from(dir)];
@@ -191,13 +200,17 @@ fn scan_dirs(dirs: &[String]) -> Result<HashMap<String, String>> {
                     Ok(ft) => ft,
                     Err(_) => continue,
                 };
+                let ps = path.to_string_lossy().to_string();
+                if path_excluded(&ps, excludes) {
+                    continue;
+                }
                 if ft.is_dir() {
                     stack.push(path);
                 } else if ft.is_file() {
                     if let Ok(meta) = entry.metadata() {
                         if meta.len() <= MAX_HASH_SIZE {
                             if let Ok(hash) = hash_file(&path) {
-                                out.insert(path.to_string_lossy().to_string(), hash);
+                                out.insert(ps, hash);
                             }
                         }
                     }
@@ -206,6 +219,18 @@ fn scan_dirs(dirs: &[String]) -> Result<HashMap<String, String>> {
         }
     }
     Ok(out)
+}
+
+/// M17 exclude semantics: directory-prefix. "/etc/pve" excludes /etc/pve and
+/// everything beneath it; an exact file path excludes just that file. A bare
+/// string prefix like "/etc/pveX" does NOT match "/etc/pve" (path boundary).
+fn path_excluded(path: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|x| {
+        path == x
+            || (path.len() > x.len()
+                && path.starts_with(x.as_str())
+                && path.as_bytes()[x.len()] == b'/')
+    })
 }
 
 fn hash_file(path: &std::path::Path) -> Result<String> {
@@ -234,4 +259,38 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_excluded_prefix_and_exact() {
+        let ex = vec!["/etc/pve".to_string()];
+        assert!(path_excluded("/etc/pve", &ex));
+        assert!(path_excluded("/etc/pve/nodes/x/lrm_status", &ex));
+        assert!(!path_excluded("/etc/pvefs", &ex), "path boundary matters");
+        assert!(!path_excluded("/etc/hosts", &ex));
+        let exact = vec!["/etc/hosts".to_string()];
+        assert!(path_excluded("/etc/hosts", &exact));
+        assert!(!path_excluded("/etc/hosts.d", &exact));
+    }
+
+    #[test]
+    fn scan_dirs_honors_excludes() {
+        let base = std::env::temp_dir().join(format!("sentinel-fim-ex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("keep")).unwrap();
+        std::fs::create_dir_all(base.join("pve/nodes/n1")).unwrap();
+        std::fs::write(base.join("keep/a.txt"), b"a").unwrap();
+        std::fs::write(base.join("pve/nodes/n1/lrm_status"), b"x").unwrap();
+
+        let dirs = vec![base.to_string_lossy().to_string()];
+        let ex = vec![base.join("pve").to_string_lossy().to_string()];
+        let map = scan_dirs(&dirs, &ex).unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.keys().next().unwrap().contains("keep/a.txt"));
+        std::fs::remove_dir_all(&base).ok();
+    }
 }

@@ -169,7 +169,7 @@ group = "rootcheck"
 description = "World-writable cron/systemd path (privilege escalation vector)"
 decoder = "rootcheck"
 mitre = ["T1053.003", "T1543.002"]
-dedup_secs = 600
+dedup_secs = 86400
 [[rule.conditions]]
 field = "check"
 kind = "exact"

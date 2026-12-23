@@ -546,8 +546,7 @@ impl AnomalyEngine {
                 }
                 let suspicious = path.starts_with("/tmp/")
                     || path.starts_with("/dev/shm/")
-                    || path.starts_with("/var/tmp/")
-                    || path.starts_with("/home/");
+                    || path.starts_with("/var/tmp/");
                 if suspicious {
                     out.push(Finding::new(
                         "proc_suspicious_path",
