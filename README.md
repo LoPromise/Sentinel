@@ -3,6 +3,8 @@
 A lightweight host intrusion detection system for Debian-based fleets, in
 pure Rust.
 
+Contributes are welcome. Its outside of my main field of experiences currently AI generated but working for 3 weeks on my hosts.
+
 **Small scope, on purpose.** Sentinel is aimed at small self-hosters who
 want security monitoring and peace of mind without the operational
 weight: one server binary, one agent binary, one SQLite file, and a
