@@ -20,13 +20,7 @@ Full design doc: [`../PLAN.md`](../PLAN.md). Generated docs site:
 
 Three goals, in order of how much they drove the design:
 
-**1. Low RAM — the focus from the start.** A monitoring stack that costs
-gigabytes is its own denial-of-service. Sentinel runs as static musl
-binaries with SQLite (WAL) as the only store. The server idles around 28 MB RSS and carries roughly 2 MB per connected agent; a 68.6-hour soak at 20 events/s (4.2M events,
-101k alerts) held RSS flat at 38–54 MB with the WAL under 5 MiB. One
-batched writer thread, bounded queues, `MALLOC_ARENA_MAX=4`. The RAM
-gates (`scripts/m0-load.sh`, `scripts/rss-profile.sh`) exist to keep
-that promise; every later feature had to stay inside the budget.
+**1. Low RAM — the focus from the start.** The server idles around 28 MB RSS and carries roughly 2 MB per connected agent
 
 **2. Strong encryption ** An agent runs with root-equivalent rights, ships every log line, and can execute pushed commands, so the crypto is load-bearing rather than bolted on:
 mutual TLS on both ports (per-agent client certs, CN = agent_id, server
@@ -35,15 +29,7 @@ certificates and a hybrid X25519MLKEM768 key exchange — quantum-safe
 TLS, so a passive tap can't harvest anything readable later — and
 argon2id password hashing with cookie sessions. The command surface is
 gated too: active response is off by default, allowlisted, rate-limited,
-and dual-audited (server request log + agent audit file).
-
-**3. Explainable.** Everything a responder needs should be readable by
-one person: TOML configs with named keys, TOML rules and decoders, YAML
-SCA policies, and a data flow you can trace end to end (decoder → rule →
-alert; inventory → debsecan match → CVE row). CVE matching is a faithful
-port of debsecan, auditable against the original. Rule conditions are
-regex/exact/exists, and there is no hot reload: a rule set is validated
-at startup or rejected, so a bad rule set can't wedge a running server.
+and dual-audited (server request log + agent audit file);
 
 ## What it does
 
