@@ -1,8 +1,7 @@
 # SENTINEL
 
 A lightweight host intrusion detection system for Debian-based fleets, in
-pure Rust. Two static binaries — a server and an agent — plus SQLite. No
-JVM, no Elasticsearch/OpenSearch, no indexer cluster, no LLMs.
+pure Rust.
 
 **Small scope, on purpose.** Sentinel is aimed at small self-hosters who
 want security monitoring and peace of mind without the operational
@@ -21,17 +20,13 @@ Three goals, in order of how much they drove the design:
 
 **1. Low RAM — the focus from the start.** A monitoring stack that costs
 gigabytes is its own denial-of-service. Sentinel runs as static musl
-binaries — no JVM, no indexer, no Python daemons — with SQLite (WAL) as
-the only store. The server idles around 28 MB RSS and carries roughly
-2 MB per connected agent; a 68.6-hour soak at 20 events/s (4.2M events,
+binaries with SQLite (WAL) as the only store. The server idles around 28 MB RSS and carries roughly 2 MB per connected agent; a 68.6-hour soak at 20 events/s (4.2M events,
 101k alerts) held RSS flat at 38–54 MB with the WAL under 5 MiB. One
 batched writer thread, bounded queues, `MALLOC_ARENA_MAX=4`. The RAM
 gates (`scripts/m0-load.sh`, `scripts/rss-profile.sh`) exist to keep
 that promise; every later feature had to stay inside the budget.
 
-**2. Strong encryption — a HIDS is a high-value target.** An agent runs
-with root-equivalent rights, ships every log line, and can execute
-pushed commands, so the crypto is load-bearing rather than bolted on:
+**2. Strong encryption ** An agent runs with root-equivalent rights, ships every log line, and can execute pushed commands, so the crypto is load-bearing rather than bolted on:
 mutual TLS on both ports (per-agent client certs, CN = agent_id, server
 CA pinned at enrollment), rustls with aws-lc-rs throughout, ML-DSA-87
 certificates and a hybrid X25519MLKEM768 key exchange — quantum-safe
@@ -381,7 +376,8 @@ Long tests (soak, dhat, load) run on a dedicated machine, not the dev box.
   quantum-safe TLS, M10); no OpenSSL.
 - Enrollment keys are single/multi-use, consumed atomically in one SQLite
   tx.
-- Agent certs carry an explicit 365-day lease. Agents renew automatically
+- Agent certs carry an explicit 365-day lease. Agents renew automaticallyo the crypto is load-bearing rather than bolted on:
+mutual TLS on both ports (per-agent client c
   over their authenticated mTLS session once the cert ages past 30 days —
   no enrollment key burned, no inbound access needed. An agent offline
   past the lease is refused, and revocations (`revoked_certs`, checked on
