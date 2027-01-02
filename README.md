@@ -1,6 +1,6 @@
 # SENTINEL
 
-A lightweight host intrusion detection system for Debian-based fleets, in
+A lightweight host intrusion detection system for Debian/Arch fleets, in
 pure Rust.
 
 Contributes are welcome. Its outside of my main field of experiences currently AI generated but working for 3 weeks on my hosts.
